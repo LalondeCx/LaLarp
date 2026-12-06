@@ -10,6 +10,9 @@
 #   run     passes its arguments to larp.exe as they are (e.g. `larp.sh run --help`)
 #
 # Settings are read from $LARP_CONF (default: ~/.local/share/larp-proton/play.conf); see play.conf.example.sh.
+# The whole script is one block: bash reads it all before running it, so a script updated (git pull) while the game
+# runs does not go on from a stale position in the new file when the game ends.
+{
 set -u
 HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
@@ -104,3 +107,4 @@ cd "$LARP_DIR" || exit 1
 code=${PIPESTATUS[0]}
 echo "exit $code"
 exit "$code"
+}
