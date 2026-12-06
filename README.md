@@ -129,9 +129,13 @@ cargo build --release -p larp
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors (`GPL-3.0-or-later`).
 - **[Darner](https://github.com/tyr0nsur/Darner)** and contributors (`GPL-3.0-or-later`) for DualSense HID, button prompts, `nv-profile`, HDR10, exposure, AMD `amdxc64` fixes, and Z-ROX controller hold.
 - **[XCL](https://github.com/ivall/xcl)** by ivall and contributors (`GPL-2.0-only`) as behavioral reference.
+- **larp** by CNF (`GPL-3.0-or-later`, original source `1c2a608`), and **[gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)** (the Community Enhanced Fork) by gamingwithhomie and contributors (`GPL-3.0-or-later`), which larp-amd builds on.
 - **[larp-amd](https://github.com/iceboerg00/larp-amd)** by iceboerg00 and contributors (`GPL-3.0-or-later`): the AMD build this fork is based on.
 - **[VIctory-Linux](https://github.com/LloydNicholson/VIctory-Linux)** by Lloyd Nicholson and contributors (`GPL-3.0-or-later`): the Proton launch approach of `scripts/linux/`, the page mapping without the wineserver (`crates/larp-hle/unix/larp_pages.rs`, from its `victory_pages.rs`) and the RADV face workaround (`scripts/linux/mesa/radv-cu-mode.patch.txt`, a patch to [Mesa](https://gitlab.freedesktop.org/mesa/mesa), MIT).
 - **[gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)** PR [#553](https://github.com/gamingwithhomie/larp/pull/553) by dot-mike (`GPL-3.0-or-later`): the tint lookup that no longer spins on a missing key (`hooks::tint_lookup_exit`).
+- Credited by VIctory-Linux for the tree its Linux work grew on: **[VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)** by avatarmanz and the reporters on its tracker whose Linux findings (issues #13, #59, #111) pointed the way; **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**, **[DexNom/VIctory](https://github.com/DexNom/VIctory)**, **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**, **[FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY)**, **[myokex/victory-amd](https://github.com/myokex/victory-amd)**, **Geckomacabre**, **cxy0072019-sketch** and **tippythetaidum** (the d16 face fix).
 - `scripts/linux/build-vkd3d.sh` and `build-radv.sh` fetch and build [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton) (LGPL-2.1) and Mesa locally; neither is part of this repository.
+
+This fork's Linux changes were made with [Claude Code](https://claude.com/claude-code).
 
 Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
