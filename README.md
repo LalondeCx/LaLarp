@@ -8,6 +8,11 @@ files the user supplies.
 copy of the game. It is not affiliated with or endorsed by the game's
 developer or publisher.
 
+> **This fork** adds running on **Linux** (Proton, vkd3d-proton, RADV) to
+> [iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd): see
+> [scripts/linux/README.md](scripts/linux/README.md). Its Linux parts are adapted
+> from [VIctory-Linux](https://github.com/LloydNicholson/VIctory-Linux) (see Credits & License).
+
 > **Community & Backup Channel (Fluxer):** Join **[https://fluxer.gg/AIsq2bg7](https://fluxer.gg/AIsq2bg7)** for release announcements, AMD/Linux testing, troubleshooting, and backup updates.
 >
 > **Codeberg Mirror (backup if GitHub is unavailable):** **[https://codeberg.org/gamingwithhomie/larp](https://codeberg.org/gamingwithhomie/larp)** — same code, branches, tags, and release ZIPs (`larp-v1.0.11-windows-nvidia.zip`, `larp-v1.0.11-linux-proton.zip`, `larp-v1.0.11-windows-amd.zip`).
@@ -20,7 +25,7 @@ developer or publisher.
 |---|---|
 | **[Setup, Quick Start & Save Migration](docs/setup-and-quickstart.md)** | Required `Larp\` folder structure, `nv-profile`, VRAM presets (`series-s` vs `series-x`), laptop iGPU fix, save transfers, AmericasLauncher |
 | **[Troubleshooting, Exit Codes & Crash Offsets](docs/troubleshooting-and-crashes.md)** | Instant fixes for `-2005270523`, `-1073741819` (AMD), `-1073740791` (`WaterTarget`), `-2147483645` (`+0x3e42541`, `+0x247af2d`, etc.) |
-| **[Controls, Mouse & Keyboard, DualSense & Mods](docs/controls-and-input.md)** | Raw Input mouse capture, default PC GTA keys, custom [`controls.example.ini`](docs/controls.example.ini), native DualSense USB/BT, `mods\` loader |
+| **[Controls, Mouse & Keyboard, DualSense & Mods](docs/controls-and-input.md)** | Raw Input mouse capture, default PC keys, custom [`controls.example.ini`](docs/controls.example.ini), native DualSense USB/BT, `mods\` loader |
 | **[Community FAQ (Q&A)](docs/faq.md)** | Why RAM/FPS is better (UMA), Ray Tracing & resolution defaults, 5–10 min 8 GB crash fix, Profile Inspector `victory.exe` mistake, building from source |
 | **[CLI & Environment Variables Reference](docs/environment-variables.md)** | Every `larp.exe` command and `LARP_*` environment switch |
 
@@ -42,7 +47,7 @@ Both the **untouched original `larp` release (`1c2a608`)** and our **Community E
 > **Easiest (v1.1.0+):** Download the **FULL** zip from [**Releases**](https://github.com/gamingwithhomie/larp/releases/latest) (`larp-v1.1.0-windows-nvidia-FULL.zip`) — it is the complete ready-to-run `Larp\` folder (`configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). No separate base/CNF package needed. Extract it, run `configure.cmd` once (point it at your own game folder), then `series-x.cmd` / `series-s.cmd`. The smaller **UPDATE** zip is only for people who already have a working `Larp\` folder (it replaces `bin\larp.exe`).
 
 1. **Extract the FULL release zip** (or, if updating, extract the UPDATE zip over your existing `Larp\` folder).
-2. **Run `configure.cmd`** and select your unpacked game folder (containing `game_scarlett_master.exe` and `.rpf` files).
+2. **Run `configure.cmd`** and select your own unpacked game folder.
 3. **NVIDIA GPUs — Set Shader Heap once** (open **Windows PowerShell as Administrator** and paste one line):
    ```powershell
    & "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048
@@ -62,7 +67,7 @@ Both the **untouched original `larp` release (`1c2a608`)** and our **Community E
 | **`exit -2005270523`** (`0x887A0005` after loading screen) | **GPU Device Removed.** On NVIDIA, run `& "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048` (or `1024`) from **Admin PowerShell**. On 8–12 GB cards, use `series-s.cmd` and set `stream_budget = 2500` in `options.ini`. |
 | **`exit -1073741819`** (`0xC0000005` on **AMD RX 9060 XT / 9070 / 9070 XT**) | **AMD `amdxc64` shader compiler crash.** Replace `Larp\bin\larp.exe` with [**v2+**](https://github.com/gamingwithhomie/larp/releases/latest) AND **delete the entire `Larp\cache` folder** before launching so broken cached DXIL is rebuilt. |
 | **`exit -1073740791`** (`WaterTarget: no host copy`) | **Wrong GPU or out of VRAM.** Force `Larp\bin\larp.exe` to **High Performance** in Windows Graphics Settings (fixes laptops/iGPUs), launch `series-s.cmd`, and set `stream_budget = 2000` in `options.ini`. |
-| **`exit -2147483645`** (`+0x3e42541` in `crashes.log` after title screen) | **Missing texture DB file.** Verify `<game_dir>\data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes) exists — some repacks omit the `graphics\` subfolder. |
+| **`exit -2147483645`** (`+0x3e42541` in `crashes.log` after title screen) | **Incomplete game folder.** Check that your own unpacked copy of the game is complete. |
 | **`exit -2147483645`** (`+0x247af2d` at `System Init`, Frame 0) | **Custom output resolution assert.** **Fixed in [v4+](https://github.com/gamingwithhomie/larp/releases/latest)** (`2560x1440`, `1920x1080`, `1664x936`, `1280x720` now launch cleanly via legacy UI layout + 2 MiB-aligned UI pool sizing). On older builds, delete `resolution = ...` from `settings.ini`. |
 | **`Error: no replacement shaders: none of these folders exists`** | You ran `larp.exe` outside the full Larp package. Place `larp.exe` inside **`Larp\bin\`** next to `shader-replace\`, `dlss\`, and `fsr\`, and launch via `series-s.cmd` / `series-x.cmd`. |
 | **Keyboard / Mouse / Controller doesn't respond at startup** | Wait for the pipeline compilation bar at the top of the screen to finish! For DualSense/controllers, also **close Steam and DS4Windows** so they don't hijack the controller. |
@@ -124,5 +129,9 @@ cargo build --release -p larp
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors (`GPL-3.0-or-later`).
 - **[Darner](https://github.com/tyr0nsur/Darner)** and contributors (`GPL-3.0-or-later`) for DualSense HID, button prompts, `nv-profile`, HDR10, exposure, AMD `amdxc64` fixes, and Z-ROX controller hold.
 - **[XCL](https://github.com/ivall/xcl)** by ivall and contributors (`GPL-2.0-only`) as behavioral reference.
+- **[larp-amd](https://github.com/iceboerg00/larp-amd)** by iceboerg00 and contributors (`GPL-3.0-or-later`): the AMD build this fork is based on.
+- **[VIctory-Linux](https://github.com/LloydNicholson/VIctory-Linux)** by Lloyd Nicholson and contributors (`GPL-3.0-or-later`): the Proton launch approach of `scripts/linux/`, the page mapping without the wineserver (`crates/larp-hle/unix/larp_pages.rs`, from its `victory_pages.rs`) and the RADV face workaround (`scripts/linux/mesa/radv-cu-mode.patch.txt`, a patch to [Mesa](https://gitlab.freedesktop.org/mesa/mesa), MIT).
+- **[gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)** PR [#553](https://github.com/gamingwithhomie/larp/pull/553) by dot-mike (`GPL-3.0-or-later`): the tint lookup that no longer spins on a missing key (`hooks::tint_lookup_exit`).
+- `scripts/linux/build-vkd3d.sh` and `build-radv.sh` fetch and build [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton) (LGPL-2.1) and Mesa locally; neither is part of this repository.
 
 Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).

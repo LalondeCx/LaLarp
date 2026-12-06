@@ -7,7 +7,7 @@
 ## 1. Prerequisites & Folder Layout
 
 To run the game, you need **two things**:
-1. **Your unpacked game folder** containing `game_scarlett_master.exe`, the `.rpf` archives (`appdata0.rpf`, `common.rpf`, `levels.rpf`, etc.), and `data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes).
+1. **Your own unpacked game folder.**
 2. **The full Larp runtime folder** (which includes `configure.cmd`, `series-s.cmd`, `series-x.cmd`, `options.ini`, `bin\dlss\`, `bin\fsr\`, `bin\shader-replace\`, and `bin\SDL3.dll`).
 
 > [!WARNING]
@@ -41,7 +41,7 @@ Larp\
 ## 2. Step-by-Step First Launch
 
 ### Step 1 — Point Larp to your game folder
-Double-click **`configure.cmd`** inside your `Larp\` folder and select your unpacked game directory (the folder containing `game_scarlett_master.exe`). This writes `game-dir.txt`.
+Double-click **`configure.cmd`** inside your `Larp\` folder and select your own unpacked game directory. This writes `game-dir.txt`.
 
 ### Step 2 — Apply the NVIDIA Shader Heap Fix (NVIDIA GPUs only)
 By default, NVIDIA's D3D12 driver limits the shader heap to **512 MiB**, which causes **`exit -2005270523` (`0x887A0005` Device Removed)** right after the loading screen.
