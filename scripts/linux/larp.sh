@@ -1,5 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# Source: VIctory-Linux@2bde0309ac12 scripts/linux/victory.sh
 # larp.sh [init | play [NAME=value...] | run <larp.exe arguments...>]
 # Runs the Windows larp.exe under Proton inside the Steam Linux Runtime, in a prefix of its own.
 # Adapted from VIctory-Linux's scripts/linux/victory.sh and this repository's bin/launch.ps1.

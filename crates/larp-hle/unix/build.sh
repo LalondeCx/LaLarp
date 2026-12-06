@@ -1,5 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
+# Source: VIctory-Linux@2bde0309ac12 crates/victory-hle/unix/build.sh
 # build.sh <folder of larp.exe>: builds larp_pages.so there (Wine only; optional). Run without the Windows
 # cross-compile environment (CARGO_ENCODED_RUSTFLAGS and the like are left out).
 set -e

@@ -1,5 +1,6 @@
 From VIctory-Linux (https://github.com/LloydNicholson/VIctory-Linux), scripts/linux/mesa/radv-cu-mode.patch.txt,
 GPL-3.0-or-later as that repository; it patches Mesa (MIT). Applies to Mesa 26.2.6 and 26.3.1.
+Source: VIctory-Linux@2bde0309ac12 scripts/linux/mesa/radv-cu-mode.patch.txt
 
 radv: RADV_VICTORY_CU_MODE, a workaround that runs compute which syncs storage memory at a workgroup barrier in CU mode
 

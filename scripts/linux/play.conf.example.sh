@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+# Source: VIctory-Linux@2bde0309ac12 scripts/linux/play.conf.example.sh
 # play.conf: a shell file scripts/linux/larp.sh sources. Copy to ~/.local/share/larp-proton/play.conf and edit.
 
 # The Larp runtime folder (from a release zip: bin/larp.exe, bin/shader-replace, bin/fsr, bin/D3D12, options.ini).
@@ -7,6 +8,9 @@ LARP_DIR="$HOME/Games/Larp"
 # The title's executable, in your own unpacked game folder (larp's docs/setup-and-quickstart.md).
 TITLE_EXE=""
 # Proton: Proton-CachyOS 11 (or GE-Proton 11) needs the Steam Linux Runtime 4.
+# A "Latest" folder is replaced when Proton updates. To keep a tested Proton, copy it to a folder of its own and name
+# that here, e.g. cp -a --reflink=auto ".../Proton-CachyOS Latest" ~/.local/share/larp-proton/proton/<version>
+# (its "version" file names it). Outside compatibilitytools.d Steam does not list it twice.
 PROTON="$HOME/.local/share/Steam/compatibilitytools.d/Proton-CachyOS Latest"
 # Extra host folders the runtime must see (another drive with the game), colon-separated.
 MOUNT=""

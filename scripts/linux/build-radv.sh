@@ -1,5 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# Source: VIctory-Linux@2bde0309ac12 scripts/linux/build-radv.sh
 # build-radv.sh [mesa tag]: builds Mesa's RADV (the AMD Vulkan driver) with mesa/radv-cu-mode.patch.txt into
 # $LARP_STATE/mesa-local (default ~/.local/share/larp-proton/mesa-local), for larp.sh alone. The system's driver is not
 # touched. From VIctory-Linux's scripts/linux/build-radv.sh (the face/mouth workaround, see README.md).

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// Source: VIctory-Linux@2bde0309ac12 crates/victory-hle/unix/victory_pages.rs
 // From VIctory-Linux (https://github.com/LloydNicholson/VIctory-Linux), crates/victory-hle/unix/victory_pages.rs.
 //! The Linux side of `xmem`'s page mappings under Wine (`direct` there loads
 //! it, from `larp_pages.so` beside larp.exe): a call that shows pages of a
