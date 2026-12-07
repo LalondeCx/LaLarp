@@ -29,6 +29,10 @@ INTRO=0
 #   DRIVER_JSON="$HOME/.local/share/larp-proton/mesa-local/share/vulkan/icd.d/radeon_icd.x86_64.json"
 # empty for the system's.
 DRIVER_JSON=""
+# 1 turns on RADV's experimental transfer queue (RADV_EXPERIMENTAL=transfer_queue): copies run on the card's DMA
+# engine. One RX 7900 XTX report halved its frame times; not yet measured on RDNA 4. Off by default; for one run:
+# larp.sh play TRANSFER_QUEUE=1
+TRANSFER_QUEUE=0
 
 # Extra environment for larp.exe, as options.ini sets it on Windows (docs/environment-variables.md has them all):
 #   LARP_HOST_MAX_WAVE=32        wave_lanes = 32 (try it on an RX 9000 whose picture stays black)
