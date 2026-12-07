@@ -1,16 +1,17 @@
-# Running larp on Linux (Proton, vkd3d-proton, RADV)
+# LaLarp: running larp on Linux (Proton, vkd3d-proton, RADV)
 
 The Windows `larp.exe` runs under Proton inside the Steam Linux Runtime, in a prefix of its own. Adapted from
 [VIctory-Linux](https://github.com/LloydNicholson/VIctory-Linux/blob/main/scripts/linux/README.md)'s scripts.
-Tested on CachyOS (kernel 7.3), RX 9070 XT, Mesa 26.3.1 (RADV), Proton-CachyOS 11.0 (20261015), with the
-`v2026.12.05-amd-4.2` release `larp.exe`.
+LaLarp follows larp-amd `v2026.12.06-amd-4.5.1`. Last tested on CachyOS (kernel 7.3), RX 9070 XT, Mesa 26.3.1
+(RADV), Proton-CachyOS 11.0 (20261015), with the `v2026.12.05-amd-4.2` release `larp.exe`; 4.5.1 is not yet tested
+on Linux.
 
 ## What it needs
 
 - Steam with **Steam Linux Runtime 4.0** and **Proton-CachyOS 11** (or GE-Proton 11) in
   `~/.local/share/Steam/compatibilitytools.d`.
 - The **Larp runtime folder** from a release zip (`bin/larp.exe`, `bin/shader-replace`, `bin/fsr`, `bin/D3D12`,
-  `options.ini`): e.g. `larp-amd-fix-4.2.zip` from this repository's releases.
+  `options.ini`): e.g. `larp-amd-fix-4.2.zip` from larp-amd's releases.
 - Your own unpacked game folder (see the repository's `docs/setup-and-quickstart.md`); `TITLE_EXE` in `play.conf` names
   its executable. Nothing of the game is part of this repository.
 - Microsoft's **`d3dcompiler_47.dll`** in the runtime folder's `bin/`, beside `larp.exe` (e.g. from
