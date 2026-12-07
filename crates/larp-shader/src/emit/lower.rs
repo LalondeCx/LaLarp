@@ -2152,6 +2152,15 @@ pub fn int_image_loads() -> bool {
     }
 }
 
+/// Whether a scalar descriptor joined after a per-lane skip is made non-uniform instead of
+/// widened ([`Lower::split_join`], larp-amd 9c7e942): on AMD under Windows only, where
+/// amdxc64 crashed on the widened form. LaLarp: not under Wine, where amdxc64 is not used and
+/// the per-lane form showed lights with flickering colored noise (RX 9070 XT, RADV): a lane
+/// that skipped keeps an older descriptor where the console's wave shares one.
+pub(super) fn amd_split_joins() -> bool {
+    host_is_amd() && !HOST_ON_WINE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether [`set_host_amd`] said the host GPU is AMD.
 pub(super) fn host_is_amd() -> bool {
     #[cfg(test)]
@@ -9559,7 +9568,7 @@ impl<'a> Lower<'a> {
             && !(self.x.native.wave64 && host_uses_wave32())
             && !LANE_PAIRS.get()
             && !LOCAL_WAVES.get()
-            && !host_is_amd()
+            && !amd_split_joins()
             && self.whole_blocks.is_some();
         if !widenable || SPLIT_JOINS.get() {
             return Ok(true);

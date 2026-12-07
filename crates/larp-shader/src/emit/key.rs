@@ -67,7 +67,7 @@ fn takes(name: &str) -> bool {
         "bvh_fences" => lower::bvh_fences_enabled(),
         "mesh_counts_exact" => lower::mesh_counts_exact(),
         "mesh_edge_flags" => super::mesh_edge_flags(),
-        "amd_split_joins" => lower::host_is_amd(),
+        "amd_split_joins" => lower::amd_split_joins(),
         "int_image_loads" => lower::int_image_loads(),
         "single_return" => super::single_return(),
         _ => true,
