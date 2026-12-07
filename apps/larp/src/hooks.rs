@@ -329,6 +329,58 @@ pub fn range_allocator(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The texture size targets of streaming categories 3 and 4, set once in the
+/// graphics settings' init (title+0x1DBDDD9, read by title+0x25DB630): `mov
+/// rcx, imm64` of four u16 at settings+0x60C, near then far for each,
+/// 0x800/0x100 and 0x800/0x80. Drawables past LOD 0 ask for the far size, so
+/// their higher mip levels are only requested once they come close: on a
+/// disk slower than the console's they arrive late (the blurred ground).
+/// From PhialsBasement/larp-linux 1613dee; opt-in in LaLarp.
+const FAR_TEXTURE_TARGETS: usize = 0x1DB_DDD9;
+const FAR_TEXTURE_OLD: [u8; 10] = [0x48, 0xB9, 0x00, 0x08, 0x00, 0x01, 0x00, 0x08, 0x80, 0x00];
+/// The near size; a far size above it asks for more than up close.
+const FAR_TEXTURE_MAX: u16 = 0x800;
+/// The smallest far size the title has (category 4's).
+const FAR_TEXTURE_MIN: u16 = 0x80;
+
+/// `LARP_FAR_TEXTURE`: the far size in pixels; unset or `0` leaves the title's own.
+fn far_texture_size() -> Option<u16> {
+    let text = std::env::var("LARP_FAR_TEXTURE").ok()?;
+    match text.trim().parse::<u16>() {
+        Ok(0) => None,
+        Ok(px) if (FAR_TEXTURE_MIN..=FAR_TEXTURE_MAX).contains(&px) => Some(px),
+        _ => {
+            tracing::warn!("LARP_FAR_TEXTURE={text}: expected 0 or {FAR_TEXTURE_MIN}..{FAR_TEXTURE_MAX}; the title's sizes stay");
+            None
+        }
+    }
+}
+
+/// `LARP_FAR_TEXTURE=<px>`: raises the far texture size targets
+/// ([`FAR_TEXTURE_TARGETS`]) so distant drawables request higher levels ahead
+/// of time. Call before the title runs.
+pub fn far_textures(blake3_hex: &str, base: usize) {
+    let Some(px) = far_texture_size() else {
+        return;
+    };
+    if larp_game::hooks::hooks(blake3_hex).is_none() {
+        tracing::warn!("hook: none for this build (far texture sizes)");
+        return;
+    }
+    let mut new = FAR_TEXTURE_OLD;
+    for far in [4, 8] {
+        // Never below the title's own far size.
+        let own = u16::from_le_bytes([new[far], new[far + 1]]);
+        new[far..far + 2].copy_from_slice(&px.max(own).to_le_bytes());
+    }
+    // SAFETY: the table's build, mapped at `base`, no title code running yet;
+    // the bytes are checked before the write.
+    match unsafe { larp_loader::patch(base + FAR_TEXTURE_TARGETS, &FAR_TEXTURE_OLD, &new) } {
+        Ok(()) => tracing::info!(far_px = px, "hook: distant drawables request texture levels up to this size (LARP_FAR_TEXTURE)"),
+        Err(e) => tracing::warn!("hook: far texture sizes at title+{FAR_TEXTURE_TARGETS:#x} not patched: {e}"),
+    }
+}
+
 pub fn capacities(blake3_hex: &str, base: usize) {
     let Some(c) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.capacities.as_ref()) else {
         tracing::warn!("hook: none for this build (capacities): the write-combined heap and the alias pool are the console's");
@@ -859,7 +911,7 @@ extern "system" fn readback_dest(item: *mut u8) -> u64 {
 /// stops the run. Call before the title runs, and before
 /// [`streamed_final`], which follows it.
 /// `budget`: the pool budget the launch asked for in the title's place, in
-/// bytes (`larp_gpu::pager`, `lower_budget`).
+/// bytes (`larp_gpu::pager`, `apply_budget`).
 pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Result<(), String> {
     let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.stream_pager) else {
         return Err("no table of the streaming pager's entry points for this build (stream pager): the layer serves \

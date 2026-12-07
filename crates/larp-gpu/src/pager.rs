@@ -127,7 +127,7 @@ const CATEGORIES: usize = 10;
 /// Where the title keeps the allocator's lock and counters ([`install`]).
 static TITLE: OnceLock<Title> = OnceLock::new();
 /// The pool budget the launch asked for, in bytes; 0 for the title's own
-/// ([`install`], [`lower_budget`]).
+/// ([`install`], [`apply_budget`]).
 static ASKED: AtomicU64 = AtomicU64::new(0);
 /// Whether a storage read the layer serves, not finished, writes `[at, at +
 /// len)` (`larp_hle` dstorage `destination_in_flight`).
@@ -158,7 +158,7 @@ pub(crate) fn in_arena(at: usize, len: usize) -> bool {
 /// The front end replaced the pager's entry points; `title` is where the
 /// title keeps its lock and counters, `in_flight` whether a storage read
 /// still writes a range, `budget` the pool budget the launch asked for in
-/// place of the title's ([`lower_budget`]). Call before the title runs.
+/// place of the title's ([`apply_budget`]). Call before the title runs.
 pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option<u64>) {
     let _ = TITLE.set(title);
     let _ = IN_FLIGHT.set(in_flight);
@@ -166,7 +166,7 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 }
 
 /// The budget the launch asked for (`larp run --stream-budget`) takes
-/// the place of the title's, with the category budgets lowered in its
+/// the place of the title's, with the category budgets scaled in its
 /// ratio.
 ///
 /// The title's budgets are constants its graphics init sets by the console
@@ -184,9 +184,12 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// after it has set the budgets and has read the pool's for nothing but
 /// that call's arguments, and no hand-out comes before it. A budget is a
 /// multiple of 64 KiB, as the title counts its use (a small page is
-/// refused where the use equals the budget). Only lower: one at or above
-/// the title's leaves the title's.
-fn lower_budget() {
+/// refused where the use equals the budget).
+///
+/// A higher budget keeps more levels resident, so less is read again from a
+/// slow disk. It is held to the arena (the pager's window, four times the
+/// title's pool), which every hand-out comes from.
+fn apply_budget() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
     if asked == 0 {
         return;
@@ -194,11 +197,13 @@ fn lower_budget() {
     let t = title();
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
-    if own == 0 || asked >= own {
+    let arena = ARENA[1].load(Relaxed) as u64;
+    if own == 0 || asked == own || asked > arena {
         tracing::warn!(
             asked_mb = asked >> 20,
             title_mb = own >> 20,
-            "streamed memory: the budget asked for (--stream-budget) is not below the title's, which stays"
+            arena_mb = arena >> 20,
+            "streamed memory: the budget asked for (--stream-budget) is the title's or past the arena; the title's stays"
         );
         return;
     }
@@ -218,7 +223,7 @@ fn lower_budget() {
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB (--stream-budget), its category budgets from {} MB to {} MB",
+        "streamed memory: the title's pool budget changed from {} MB to {} MB (--stream-budget), its category budgets from {} MB to {} MB",
         own >> 20,
         asked >> 20,
         mb(0),
@@ -234,7 +239,7 @@ pub fn open(base: usize, len: usize) {
     ARENA[0].store(base, Relaxed);
     ARENA[1].store(pages as usize * PAGE, Relaxed);
     *state() = Some(State::new(base, pages));
-    lower_budget();
+    apply_budget();
     tracing::debug!(
         base = format_args!("{base:#x}"),
         len = format_args!("{:#x}", pages as usize * PAGE),
