@@ -73,3 +73,15 @@ pub(crate) fn opt_async_submit() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_opt_in(&ON, "LARP_ASYNC_SUBMIT", "async strict-FIFO larp-queue submission worker")
 }
+
+/// `LARP_OPT_SKIP_UNTOUCHED_LISTS=0` turns it off: a title list closed with
+/// nothing recorded is not sent to ExecuteCommandLists (larpcity #1230).
+#[inline]
+pub(crate) fn opt_skip_untouched_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_SKIP_UNTOUCHED_LISTS",
+        "skip submitting untouched title command lists",
+    )
+}
