@@ -108,6 +108,14 @@ echo "title:  $TITLE_EXE, as an Xbox $CONSOLE"
 echo "proton: $PROTON"
 echo "exe:    $EXE"
 echo "log:    $log"
+# A power-saver (or balanced) profile can hold the CPU's clocks far below boost and cost frames while the card idles;
+# a launch outside Steam or gamemode does not change it (from larpcity/larp PR #1924).
+if command -v powerprofilesctl >/dev/null 2>&1; then
+    case "$(powerprofilesctl get 2>/dev/null || true)" in
+        power-saver) echo "warning: power profile is power-saver: the CPU's clocks may be held down (powerprofilesctl set performance)" >&2;;
+        balanced) echo "note:   power profile is balanced; performance can avoid CPU throttling in heavy scenes (powerprofilesctl set performance)" >&2;;
+    esac
+fi
 # While the game runs the PC neither sleeps nor counts as idle.
 inhibit=()
 command -v systemd-inhibit >/dev/null && inhibit=(systemd-inhibit --what=sleep:idle --who=larp "--why=game running")
