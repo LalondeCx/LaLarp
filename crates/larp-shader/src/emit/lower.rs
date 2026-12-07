@@ -2135,7 +2135,7 @@ pub fn set_host_wine(on: bool) {
 /// (663cd53) because AMD's Windows compiler (amdxc64) crashed on RX 9000 building the
 /// programs it changes; that compiler is not used under Wine, so LaLarp keeps it there.
 /// `LARP_INT_IMAGE_LOADS=0|1` overrides.
-pub(super) fn int_image_loads() -> bool {
+pub fn int_image_loads() -> bool {
     #[cfg(test)]
     {
         return true;

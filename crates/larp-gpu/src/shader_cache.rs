@@ -91,6 +91,9 @@ fn host_values(hash: &mut blake3::Hasher) {
         u8::from(larp_shader::emit::host_uses_wave32()),
         u8::from(larp_shader::emit::bvh_fences_enabled()),
         u8::from(larp_shader::emit::heap_first_lane()),
+        // LaLarp, under Wine: integer image loads as integers, one return block.
+        u8::from(larp_shader::emit::int_image_loads()),
+        u8::from(larp_shader::emit::single_return()),
     ]);
     // And the widest waves the host runs: a host of 64-lane waves retries
     // with the 32-lane forms what does not translate for 64.

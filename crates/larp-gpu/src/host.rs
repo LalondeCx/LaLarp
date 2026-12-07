@@ -2008,6 +2008,8 @@ fn create() -> windows::core::Result<Host> {
         let is_amd = ids.is_some_and(|(vendor, _)| vendor == 0x1002);
         larp_shader::emit::set_host_amd(is_amd);
         larp_shader::emit::set_host_wine(on_wine());
+        // Under Wine, vkd3d-proton's dxil-spirv reads the translated code: one return block.
+        larp_shader::emit::set_single_return(on_wine());
         // The RX 6000 workarounds (AMD RDNA 2 under Windows): by the card's generation, its PCI
         // device id (`crate::amdgen`), where the table knows it; else by what the driver lacks:
         // byte offset views (`D3D12_OPTIONS22.CreateByteOffsetViewsSupported`, see

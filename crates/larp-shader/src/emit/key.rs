@@ -51,6 +51,8 @@ pub const REVISIONS: &[(&str, u32)] = &[
     ("amd_split_joins", 1),
     // Integer image loads as `textureLoad.i32` (`int_image_loads`; LaLarp, on under Wine).
     ("int_image_loads", 1),
+    // One return block per function, under Wine (`single_return`; larpcity 49e92e1).
+    ("single_return", 1),
 ];
 
 /// Whether this host takes the path of the revision named `name`; one not
@@ -67,6 +69,7 @@ fn takes(name: &str) -> bool {
         "mesh_edge_flags" => super::mesh_edge_flags(),
         "amd_split_joins" => lower::host_is_amd(),
         "int_image_loads" => lower::int_image_loads(),
+        "single_return" => super::single_return(),
         _ => true,
     }
 }
