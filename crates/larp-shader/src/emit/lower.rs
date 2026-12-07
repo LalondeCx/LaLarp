@@ -2120,6 +2120,38 @@ thread_local! {
     pub(super) static TEST_HOST_AMD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+static HOST_ON_WINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the layer runs under Wine (Proton, vkd3d-proton), where
+/// D3D12 goes to Vulkan: some translations are only right there ([`int_image_loads`]).
+pub fn set_host_wine(on: bool) {
+    HOST_ON_WINE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether integer image loads are lowered as `textureLoad.i32` with an integer element
+/// type (larp-amd 16cacd1, [`Lower::image_load_read_as_int`]). Under vkd3d-proton a float
+/// load of a `*_UINT` view reads integer texels wrong (shadow masks, light grids:
+/// artifacts on RADV and NVIDIA alike), so it is on under Wine. larp-amd 4.6 took it out
+/// (663cd53) because AMD's Windows compiler (amdxc64) crashed on RX 9000 building the
+/// programs it changes; that compiler is not used under Wine, so LaLarp keeps it there.
+/// `LARP_INT_IMAGE_LOADS=0|1` overrides.
+pub(super) fn int_image_loads() -> bool {
+    #[cfg(test)]
+    {
+        return true;
+    }
+    #[allow(unreachable_code)]
+    {
+        static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        let asked = *ASKED.get_or_init(|| match std::env::var("LARP_INT_IMAGE_LOADS").ok().as_deref().map(str::trim) {
+            Some("0" | "off" | "false") => Some(false),
+            Some("1" | "on" | "true") => Some(true),
+            _ => None,
+        });
+        asked.unwrap_or_else(|| HOST_ON_WINE.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
 /// Whether [`set_host_amd`] said the host GPU is AMD.
 pub(super) fn host_is_amd() -> bool {
     #[cfg(test)]
@@ -2170,7 +2202,13 @@ pub fn heap_first_lane() -> bool {
         // On every AMD host (it was RX 6000 only): the same fault came on RDNA 3 in a fight with
         // the police (mesh 06a8af4c912176a2, pixel d36148c34da53e8c; RX 7900 XTX and RX 7800 XT,
         // larp-amd issue 247), gone with it on, as upstream has it on every AMD card.
-        _ => HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed),
+        // LaLarp: under Wine (vkd3d-proton on RADV) amdxc64 is not used and that fault is not
+        // seen; there it stays as in 4.5.1, on RX 6000 only.
+        _ => {
+            HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
+                && (!HOST_ON_WINE.load(std::sync::atomic::Ordering::Relaxed)
+                    || HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed))
+        }
     }
 }
 
@@ -13321,7 +13359,7 @@ impl<'a> Lower<'a> {
         if uav && op != 66 {
             return Err("sampling a UAV");
         }
-        let int_load = !sample && !*d16 && self.image_load_read_as_int(inst);
+        let int_load = !sample && !*d16 && int_image_loads() && self.image_load_read_as_int(inst);
         let load_props = if int_load {
             (kind | if uav { 0x1000 } else { 0 }, 0x405)
         } else {
