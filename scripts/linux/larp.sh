@@ -96,6 +96,11 @@ if [ "${TRANSFER_QUEUE:-0}" = 1 ]; then
         export RADV_EXPERIMENTAL=${RADV_EXPERIMENTAL:+$RADV_EXPERIMENTAL,}transfer_queue;; esac
     echo "radv:   RADV_EXPERIMENTAL=$RADV_EXPERIMENTAL"
 fi
+# RADV's compiled code: vkd3d-proton's pipeline blobs leave it to Mesa's disk cache, whose 1 GB default holds a
+# fraction of the title's ~95,000 pipelines; an evicted one compiles again at its first draw (seconds of freeze when
+# an effect first shows). The cache stays where it is, only its limit is raised; `LARP_WARM_BLOBS=1` for one run
+# fills it at the start (from PhialsBasement/larp-linux f954260).
+export MESA_SHADER_CACHE_MAX_SIZE=${MESA_SHADER_CACHE_MAX_SIZE:-32G}
 
 args=(run "$(win "$TITLE_EXE")" --execute)
 [ "$CONSOLE" = series-s ] && args+=(--console series-s)

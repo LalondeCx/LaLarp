@@ -446,6 +446,21 @@ static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 /// Pipelines not created because their entry was there ([`unless_on_disk`]).
 pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 
+/// `LARP_WARM_BLOBS=1`: the start's warming creates graphics pipelines from their blobs too, rather
+/// than passing them over. Where the blob holds no driver code (vkd3d-proton on RADV leaves that to
+/// Mesa's disk cache), the first draw with a passed-over pipeline compiles it, seconds for an effect's
+/// few; created here, they compile at the start and fill the driver's cache for later runs.
+fn warms_from_blobs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_WARM_BLOBS").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("pipelines: warming creates graphics pipelines from their blobs too (LARP_WARM_BLOBS=1)");
+        }
+        on
+    })
+}
+
 /// Blobs handed to the writer and not on disk yet, by name: a second
 /// pipeline of the same name meanwhile is given this one.
 static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
@@ -458,7 +473,7 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    if WARMING.get().0 && kind != "compute" && on_disk(name) {
+    if WARMING.get().0 && kind != "compute" && on_disk(name) && !warms_from_blobs() {
         WARMING.set((true, true));
         PASSED_OVER.fetch_add(1, Relaxed);
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
