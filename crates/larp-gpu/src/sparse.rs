@@ -198,7 +198,7 @@ static MAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static UNMAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 
 /// The device's tiled resources tier (0 where it is not known).
-fn tier(device: &ID3D12Device) -> i32 {
+fn tier(device: &ID3D12Device, amd: bool) -> i32 {
     let known = TIER.load(Ordering::Relaxed);
     if known >= 0 {
         return known;
@@ -221,7 +221,8 @@ fn tier(device: &ID3D12Device) -> i32 {
     // drives at every chunk map/unmap. Whole buffers take no such path.
     let no_sparse = match std::env::var("LARP_WINE_NO_SPARSE") {
         Ok(v) => v != "0",
-        Err(_) => crate::host::on_wine(),
+        // The crash was NVIDIA's: RADV keeps reserved buffers (larpcity PR #755).
+        Err(_) => crate::host::on_wine() && !amd,
     };
     if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && no_sparse {
         tracing::warn!(
@@ -272,7 +273,7 @@ impl Sparse {
     /// whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
-        if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
+        if tier(&host.device, host.is_amd()) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;
         }
         let width = size.max(1).next_multiple_of(chunk);
