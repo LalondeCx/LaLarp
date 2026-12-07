@@ -12723,6 +12723,49 @@ fn buffers() -> u32 {
     })
 }
 
+fn parse_max_frame_latency(raw: Option<&str>, unpaced: bool) -> Option<usize> {
+    match raw.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => None,
+        Some(v) if !v.is_empty() => v.parse::<usize>().ok().map(|n| n.clamp(1, 4)).or_else(|| unpaced.then_some(1)),
+        _ => unpaced.then_some(1),
+    }
+}
+
+/// How many frames we presented may still be on the card when the next is
+/// presented (`LARP_MAX_FRAME_LATENCY`: `0`/`off` none, `1` to `4`; unset, `1`
+/// where Reflex does not pace the title, which is always on AMD). Without
+/// Reflex's sleep nothing bounds how far the title runs ahead of the card,
+/// and frames queue behind each other. From larpcity/larp PR #1962.
+fn max_frame_latency() -> Option<usize> {
+    static CAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let unpaced = !crate::reflex::sleeping();
+        let cap = parse_max_frame_latency(std::env::var("LARP_MAX_FRAME_LATENCY").ok().as_deref(), unpaced);
+        tracing::info!(
+            max_in_flight = cap.unwrap_or(0),
+            unpaced,
+            "swap chain: presented frames the card may still hold (LARP_MAX_FRAME_LATENCY)"
+        );
+        cap
+    })
+}
+
+/// Drops the presents that have landed (`finished`), then the oldest one if
+/// `max_in_flight` or more are still in the air: the one to wait for.
+fn pop_excess_present_flight(
+    flights: &mut std::collections::VecDeque<u64>,
+    finished: u64,
+    max_in_flight: usize,
+) -> Option<u64> {
+    while flights.front().is_some_and(|&f| f <= finished) {
+        flights.pop_front();
+    }
+    if max_in_flight == 0 {
+        return None;
+    }
+    (flights.len() >= max_in_flight).then(|| flights.pop_front()).flatten()
+}
+
 /// Whether the swap chain was made to present without waiting for the
 /// screen's refresh and with tearing allowed (the system says it can:
 /// `DXGI_FEATURE_PRESENT_ALLOW_TEARING`). A present that names it goes to the
@@ -12753,6 +12796,9 @@ struct Presenter {
     /// present in the air, and the submission it last flew as (it is used
     /// again once that one has finished).
     ahead: Vec<(HostList, u64)>,
+    /// The submissions our last presents flew as, oldest first, kept to
+    /// bound how many the card may still hold ([`max_frame_latency`]).
+    present_flights: std::collections::VecDeque<u64>,
     hwnd: HWND,
     meter: Meter,
 }
@@ -13374,6 +13420,7 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            p.present_flights.clear();
             crate::dlssfg::before_resize();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
@@ -13520,11 +13567,28 @@ impl Host {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
             {
+                // Frame generation paces its own presents.
+                let pace = late() && crate::dlssfg::asked_count() == 0 && !crate::xefg::on();
+                match max_frame_latency().filter(|_| pace) {
+                    Some(max_in_flight) => loop {
+                        let finished = FINISHED.load(Ordering::Acquire);
+                        let Some(oldest) = pop_excess_present_flight(&mut p.present_flights, finished, max_in_flight)
+                        else {
+                            break;
+                        };
+                        let _zone = larp_tracy::zone!("present: wait for an earlier present to land");
+                        relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= oldest);
+                    },
+                    None => p.present_flights.clear(),
+                }
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 crate::xefg::before_present();
                 presented(p.swap_chain.Present(0, present_flags()));
                 crate::xefg::after_present();
+                if pace && flown != 0 && max_frame_latency().is_some() {
+                    p.present_flights.push_back(flown);
+                }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
@@ -13687,6 +13751,7 @@ impl Host {
                 format,
                 copy,
                 ahead: Vec::new(),
+                present_flights: std::collections::VecDeque::new(),
                 hwnd,
                 meter: Meter::new(),
             })
@@ -14674,5 +14739,34 @@ fn pump() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+#[cfg(test)]
+mod present_pacer_tests {
+    use std::collections::VecDeque;
+
+    use super::{parse_max_frame_latency, pop_excess_present_flight};
+
+    #[test]
+    fn max_frame_latency_parses_defaults_and_overrides() {
+        assert_eq!(parse_max_frame_latency(None, false), None);
+        assert_eq!(parse_max_frame_latency(None, true), Some(1));
+        assert_eq!(parse_max_frame_latency(Some("0"), true), None);
+        assert_eq!(parse_max_frame_latency(Some("off"), true), None);
+        assert_eq!(parse_max_frame_latency(Some("2"), false), Some(2));
+        assert_eq!(parse_max_frame_latency(Some("9"), true), Some(4));
+    }
+
+    #[test]
+    fn present_flight_queue_waits_only_for_unlanded_presents() {
+        let mut flights = VecDeque::from([10, 20]);
+        assert_eq!(pop_excess_present_flight(&mut flights, 12, 1), Some(20));
+        assert!(flights.is_empty());
+        let mut flights = VecDeque::from([10, 20]);
+        assert_eq!(pop_excess_present_flight(&mut flights, 25, 1), None);
+        let mut flights = VecDeque::from([10, 20]);
+        assert_eq!(pop_excess_present_flight(&mut flights, 12, 2), None);
+        assert_eq!(flights.len(), 1);
     }
 }

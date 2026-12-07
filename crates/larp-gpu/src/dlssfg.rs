@@ -295,6 +295,11 @@ pub(crate) fn fsr_version_made() -> Option<String> {
     held(&FSR_RUNS).clone()
 }
 
+/// How many generated pictures are asked for per frame (0: none).
+pub(crate) fn asked_count() -> u32 {
+    asked()
+}
+
 /// What was asked for.
 fn asked() -> u32 {
     ASKED.load(Relaxed)
