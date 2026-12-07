@@ -2,8 +2,9 @@
 
 The Windows `larp.exe` runs under Proton inside the Steam Linux Runtime, in a prefix of its own. Adapted from
 [VIctory-Linux](https://github.com/LloydNicholson/VIctory-Linux/blob/main/scripts/linux/README.md)'s scripts.
-Tested on CachyOS (kernel 7.3), RX 9070 XT, Mesa 26.3.1 (RADV), Proton-CachyOS 11.0 (20261015), with the
-`v2026.12.05-amd-4.2` release `larp.exe`.
+This branch follows larp-amd `v2026.12.06-amd-4.5.1`. Last tested on CachyOS (kernel 7.3), RX 9070 XT, Mesa 26.3.1
+(RADV), Proton-CachyOS 11.0 (20261015), with the `v2026.12.05-amd-4.2` release `larp.exe`; 4.5.1 is not yet tested
+on Linux.
 
 ## What it needs
 
