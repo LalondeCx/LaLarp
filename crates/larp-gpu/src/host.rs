@@ -14733,8 +14733,12 @@ fn switch_borderless(hwnd: HWND) {
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
         };
         let exact = env_on("LARP_BORDERLESS_EXACT");
-        let avoid_direct_flip =
-            !exact && (OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed) || env_on("LARP_NO_TEARING") || env_on("LARP_BORDERLESS_COMPOSED"));
+        // Under Wine the window covers its monitor exactly: winex11 sets
+        // _NET_WM_STATE_FULLSCREEN only for a window that covers its whole monitor,
+        // and there is no DWM to keep out of Direct Flip (larpcity/larp #1650).
+        let avoid_direct_flip = !exact
+            && !on_wine()
+            && (OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed) || env_on("LARP_NO_TEARING") || env_on("LARP_BORDERLESS_COMPOSED"));
         // To stay in DWM Composed Flip the window must not match the monitor exactly: it is made
         // 1 px taller than the monitor, not shorter, so that no row of the monitor is left
         // uncovered (1 px shorter showed the taskbar's top row under the picture, on a
