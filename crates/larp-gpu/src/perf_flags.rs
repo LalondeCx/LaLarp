@@ -47,3 +47,29 @@ pub(crate) fn opt_release_held() -> bool {
         "non-blocking release_held + bounded COM reaper",
     )
 }
+
+/// Off unless set to `1`: an experiment kept for A/B runs.
+#[inline]
+fn env_opt_in(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
+    *cell.get_or_init(|| {
+        let on = std::env::var(var).is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "perf: {label} ({var}, opt-in)");
+        on
+    })
+}
+
+/// `LARP_EARLY_COPY_FLUSH=1`: the copy queue's uploads are sent at the start
+/// of a submission and its fence signalled at once (larpcity/larp PR #1959).
+#[inline]
+pub(crate) fn opt_early_copy_flush() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_opt_in(&ON, "LARP_EARLY_COPY_FLUSH", "early copy-queue submission & immediate copy_fence signal")
+}
+
+/// `LARP_ASYNC_SUBMIT=1`: the title's submissions, signals, waits and
+/// presents run on a worker thread of ours, in order (larpcity/larp PR #1959).
+#[inline]
+pub(crate) fn opt_async_submit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_opt_in(&ON, "LARP_ASYNC_SUBMIT", "async strict-FIFO larp-queue submission worker")
+}
