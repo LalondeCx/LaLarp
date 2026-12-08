@@ -125,14 +125,14 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    bvh_fences_enabled, defer_pixel_discards, heap_first_lane, heap_nonuniform_programs, host_max_wave, host_uses_wave32, set_host_amd,
+    bvh_fences_enabled, defer_pixel_discards, heap_first_lane, heap_nonuniform_programs, host_max_wave, int_image_loads, host_uses_wave32, set_host_amd, set_host_wine,
     set_host_max_wave, set_host_rdna2,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_STRIDE_CBV, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_single_return, set_view_heap_limit, set_view_title_limit, single_return, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 
@@ -460,10 +460,29 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
 /// alpha-tested surface can differ.
 /// The pixel programs an AMD host translates with their killed lanes leaving at the kill
 /// when `LARP_NO_LIVE_QUADS` is not set: those device-removed reports name (two from
-/// larp's issue 353, one from larp-amd's issue 119 on an RX 6600), in order. Every such
+/// larp's issue 353, one from larp-amd's issue 119 on an RX 6600; two each learned on two
+/// players' PCs in 4.5.1: 35dff73759428365 on RX 9000 in larp-amd issues 476 and 479,
+/// b37565055f2f7d3b on RX 7000 in larp-amd issues 493 and 526), in order. Every such
 /// program (`all`) protects more, but its form makes AMD's driver compiler take hours on a
 /// first start (measured 6 December 2026: hours for all, under 5 minutes for this list).
-const DEFAULT_NO_LIVE_QUADS: [u64; 3] = [0x43fc_2af1_f709_20f1, 0x59b1_ba49_4f18_c894, 0xc10e_7d95_d826_6d2a];
+const DEFAULT_NO_LIVE_QUADS: [u64; 5] = [
+    0x35df_f737_5942_8365,
+    0x43fc_2af1_f709_20f1,
+    0x59b1_ba49_4f18_c894,
+    0xb375_6505_5f2f_7d3b,
+    0xc10e_7d95_d826_6d2a,
+];
+
+/// LaLarp: the list under Wine, as before larp-amd 4.6 (a36fdaf). The two programs 4.6
+/// added (35dff73759428365, b37565055f2f7d3b; learned on Windows from amdxc64 device
+/// removals) gave lights flickering with colored noise on an RX 9070 XT under Proton
+/// (RADV), which does not use amdxc64. `LARP_NO_LIVE_QUADS` still names its own list.
+const WINE_NO_LIVE_QUADS: [u64; 3] = [0x43fc_2af1_f709_20f1, 0x59b1_ba49_4f18_c894, 0xc10e_7d95_d826_6d2a];
+
+/// The default list on this host ([`DEFAULT_NO_LIVE_QUADS`], or [`WINE_NO_LIVE_QUADS`] under Wine).
+fn default_no_live_quads() -> &'static [u64] {
+    if lower::host_on_wine() { &WINE_NO_LIVE_QUADS } else { &DEFAULT_NO_LIVE_QUADS }
+}
 
 /// Pixel programs an earlier run on this PC removed the device at (the program of the
 /// command a list stopped at, from device-removed data: `larp_gpu`'s learned list in the
@@ -495,7 +514,7 @@ pub fn learned_takes(container: &[u8]) -> bool {
         && lower::host_is_amd()
         && Container::parse(container).is_ok_and(|c| {
             let h = by_hash::hash(&c);
-            learned(h) && DEFAULT_NO_LIVE_QUADS.binary_search(&h).is_err()
+            learned(h) && default_no_live_quads().binary_search(&h).is_err()
         })
 }
 
@@ -538,7 +557,7 @@ impl NoLiveQuads {
     /// Whether the pixel program `hash` is translated with its killed lanes leaving at the kill.
     fn takes(&self, host_amd: bool, hash: u64) -> bool {
         match self {
-            NoLiveQuads::ByHost => host_amd && DEFAULT_NO_LIVE_QUADS.binary_search(&hash).is_ok(),
+            NoLiveQuads::ByHost => host_amd && default_no_live_quads().binary_search(&hash).is_ok(),
             NoLiveQuads::None => false,
             NoLiveQuads::All => true,
             NoLiveQuads::Named(named) => named.binary_search(&hash).is_ok(),
@@ -550,7 +569,7 @@ impl NoLiveQuads {
     fn key(&self, host_amd: bool) -> Option<String> {
         match self {
             NoLiveQuads::ByHost => host_amd.then(|| {
-                DEFAULT_NO_LIVE_QUADS.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(",")
+                default_no_live_quads().iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(",")
             }),
             NoLiveQuads::None => None,
             NoLiveQuads::All => Some("all".to_owned()),
@@ -1088,9 +1107,11 @@ fn corner_index_mask() -> u32 {
 /// `n + 32` of a console wave: a host wave of 32 holds all 64, and a ballot, a reduction, a
 /// first-lane read is the console wave's without anything crossing between host waves.
 ///
-/// For a thread group of whole console waves that uses no group memory (the console waves of
-/// a group then share nothing; each is a host wave of the group's `threads / 2` host
-/// threads).
+/// For a thread group of whole console waves (each is a host wave of the group's
+/// `threads / 2` host threads). Group memory is read and written by each of a thread's two
+/// lanes for itself, first lane first, as the console wave's lanes do at one instruction;
+/// the group's barriers are met by every host thread as often as by every console thread
+/// (none inside a per-lane branch: the rewrite refuses those).
 fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<(HostShader, Option<u32>), ShaderError> {
     let per_lane = structure::structure(p)?;
     let wide: std::collections::HashSet<usize> =
@@ -1432,8 +1453,14 @@ mod no_live_quads_tests {
         assert_eq!(key(Some("0"), false), None);
         assert_eq!(key(Some("0"), true), None);
         // An AMD host's default is its list, keyed as that list asked for is; `all` is another key.
-        assert_eq!(key(None, true).as_deref(), Some("43fc2af1f70920f1,59b1ba494f18c894,c10e7d95d8266d2a"));
-        assert_eq!(key(Some("c10e7d95d8266d2a,59b1ba494f18c894,43fc2af1f70920f1"), false), key(None, true));
+        assert_eq!(
+            key(None, true).as_deref(),
+            Some("35dff73759428365,43fc2af1f70920f1,59b1ba494f18c894,b37565055f2f7d3b,c10e7d95d8266d2a")
+        );
+        assert_eq!(
+            key(Some("c10e7d95d8266d2a,b37565055f2f7d3b,59b1ba494f18c894,43fc2af1f70920f1,35dff73759428365"), false),
+            key(None, true)
+        );
         assert_eq!(key(Some("ALL"), false).as_deref(), Some("all"));
         assert_ne!(key(Some("1"), true), key(None, true));
         // A list is keyed by its programs, however it is written.

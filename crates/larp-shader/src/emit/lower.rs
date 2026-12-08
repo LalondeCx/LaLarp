@@ -1112,9 +1112,18 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
                         && v.sdwa.is_none()
                         && !name.starts_with("v_mbcnt")
                         && !name.starts_with("v_cmpx")
+                        && !name.starts_with("v_div_fmas")
                         && !name.contains("lane") =>
                 {
-                    v.src.clone()
+                    let reads_dst = matches!(
+                        name,
+                        "v_fmac_f32" | "v_mac_f32" | "v_fmac_f16" | "v_mac_f16" | "v_swap_b32" | "v_swap_b16"
+                    ) || name.starts_with("v_dot");
+                    let mut ops = v.src.clone();
+                    if reads_dst && let Some(dst) = v.dst {
+                        ops.push(dst);
+                    }
+                    ops
                 }
                 _ => continue,
             };
@@ -1122,18 +1131,26 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
                 continue; // lanes outside EXEC keep another value
             }
             let alike = ops.iter().all(|op| match *op {
-                Operand::Vector { reg, .. } => {
-                    // every dword of the operand the instruction reads from that register on
-                    let read: Vec<Value> =
-                        inst.reads.iter().filter(|r| matches!(r.0, Reg::V(x) if x >= reg)).map(|r| r.1).collect();
-                    !read.is_empty() && read.iter().all(|x| same.contains(x))
-                }
-                // a scalar is one value; a lane mask is not, unless a compare of such values made it
-                Operand::Scalar { code, .. } if code != NULL => {
-                    inst.read(Reg::S(code)).is_none_or(|x| !is_mask(x) || same.contains(&x))
-                }
-                _ => true,
-            });
+                    Operand::Vector { reg, .. } => {
+                        // every dword of the operand the instruction reads from that register on
+                        let read: Vec<Value> = inst
+                            .reads
+                            .iter()
+                            .filter(|r| matches!(r.0, Reg::V(x) if x >= reg))
+                            .map(|r| r.1)
+                            .collect();
+                        !read.is_empty() && read.iter().all(|x| same.contains(x))
+                    }
+                    // a scalar is one value; a lane mask is not, unless a compare of such values made it
+                    Operand::Scalar { code, dwords } if code != NULL => {
+                        (code..code.saturating_add(dwords)).all(|c| {
+                            inst.read(Reg::S(c)).is_none_or(|x| !is_mask(x) || same.contains(&x))
+                        })
+                    }
+                    // VCCZ/EXECZ/SCC/LDS_DIRECT and interpolation attributes are not lane-uniform.
+                    Operand::Const(251..=254) | Operand::Attr { .. } => false,
+                    _ => true,
+                });
             if alike {
                 same.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
             }
@@ -2097,8 +2114,64 @@ pub fn set_host_amd(on: bool) {
     HOST_IS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`host_is_amd`] as given, whatever [`set_host_amd`] said.
+    pub(super) static TEST_HOST_AMD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+static HOST_ON_WINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the layer runs under Wine (Proton, vkd3d-proton), where
+/// D3D12 goes to Vulkan: some translations are only right there ([`int_image_loads`]).
+pub fn set_host_wine(on: bool) {
+    HOST_ON_WINE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether integer image loads are lowered as `textureLoad.i32` with an integer element
+/// type (larp-amd 16cacd1, [`Lower::image_load_read_as_int`]). Under vkd3d-proton a float
+/// load of a `*_UINT` view reads integer texels wrong (shadow masks, light grids:
+/// artifacts on RADV and NVIDIA alike), so it is on under Wine. larp-amd 4.6 took it out
+/// (663cd53) because AMD's Windows compiler (amdxc64) crashed on RX 9000 building the
+/// programs it changes; that compiler is not used under Wine, so LaLarp keeps it there.
+/// `LARP_INT_IMAGE_LOADS=0|1` overrides.
+pub fn int_image_loads() -> bool {
+    #[cfg(test)]
+    {
+        return true;
+    }
+    #[allow(unreachable_code)]
+    {
+        static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        let asked = *ASKED.get_or_init(|| match std::env::var("LARP_INT_IMAGE_LOADS").ok().as_deref().map(str::trim) {
+            Some("0" | "off" | "false") => Some(false),
+            Some("1" | "on" | "true") => Some(true),
+            _ => None,
+        });
+        asked.unwrap_or_else(|| HOST_ON_WINE.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// Whether a scalar descriptor joined after a per-lane skip is made non-uniform instead of
+/// widened ([`Lower::split_join`], larp-amd 9c7e942): on AMD under Windows only, where
+/// amdxc64 crashed on the widened form. LaLarp: not under Wine, where amdxc64 is not used and
+/// the per-lane form showed lights with flickering colored noise (RX 9070 XT, RADV): a lane
+/// that skipped keeps an older descriptor where the console's wave shares one.
+pub(super) fn amd_split_joins() -> bool {
+    host_is_amd() && !HOST_ON_WINE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether [`set_host_wine`] said the layer runs under Wine.
+pub(super) fn host_on_wine() -> bool {
+    HOST_ON_WINE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether [`set_host_amd`] said the host GPU is AMD.
 pub(super) fn host_is_amd() -> bool {
+    #[cfg(test)]
+    if let Some(amd) = TEST_HOST_AMD.get() {
+        return amd;
+    }
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -2126,7 +2199,7 @@ pub fn set_host_rdna2(on: bool) {
 
 /// Whether a heap index that is not marked non-uniform is read as one value for the wave
 /// (`WaveReadLaneFirst`) before its handle is made ([`super::shader::Shader::heap_handle`]):
-/// on by default on [`set_host_rdna2`] hosts, else off; `LARP_HEAP_FIRST_LANE=0|1` overrides.
+/// on by default on every AMD host, else off; `LARP_HEAP_FIRST_LANE=0|1` overrides.
 ///
 /// Why: AMD's Windows driver for RDNA 2 (amdxc64, GFX10.3) makes a wrong address from
 /// `createHandleFromHeap` with an index loaded per lane inside a pixel program's divergent
@@ -2140,9 +2213,15 @@ pub fn heap_first_lane() -> bool {
     match std::env::var("LARP_HEAP_FIRST_LANE").ok().as_deref().map(str::trim) {
         Some("1") => true,
         Some("0") => false,
+        // On every AMD host (it was RX 6000 only): the same fault came on RDNA 3 in a fight with
+        // the police (mesh 06a8af4c912176a2, pixel d36148c34da53e8c; RX 7900 XTX and RX 7800 XT,
+        // larp-amd issue 247), gone with it on, as upstream has it on every AMD card.
+        // LaLarp: under Wine (vkd3d-proton on RADV) amdxc64 is not used and that fault is not
+        // seen; there it stays as in 4.5.1, on RX 6000 only.
         _ => {
             HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
-                && HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
+                && (!HOST_ON_WINE.load(std::sync::atomic::Ordering::Relaxed)
+                    || HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed))
         }
     }
 }
@@ -9474,7 +9553,8 @@ impl<'a> Lower<'a> {
     /// console waves; a wave64 program on a host of 32-lane waves, whose
     /// retries are the forms of [`super::emit_forms`] for such programs; lane pairs or each
     /// host wave on its own; a program with an indirect exit, whose per-lane regions are not
-    /// known), or where the retry failed ([`with_split_joins`]), each lane keeps its own
+    /// known; an AMD host, whose shader compiler crashes on the widened form), or where the
+    /// retry failed ([`with_split_joins`]), each lane keeps its own
     /// descriptor and the handle is non-uniform (`NonUniformResourceIndex`).
     fn split_join(&self, src: &Source) -> Result<bool, Why> {
         if self.joined_alike(src) {
@@ -9483,11 +9563,17 @@ impl<'a> Lower<'a> {
         // (a group of one console wave: in a group of several the waves would decide the
         // branch each on its own, and a group barrier in its region would wait for waves that
         // never enter it, as [`super::widen`] says)
+        // Not on an AMD host: AMD's D3D12 shader compiler (amdxc64.dll) crashes on what the
+        // widening makes of such a program (an access violation while the pipeline is made,
+        // RX 9070 XT, compute program c1eee35dbc50a9ef; larp-amd #348), where the same program
+        // with the handle non-uniform compiles. The handle is each lane's own there, as on
+        // the other hosts' paths that do not widen.
         let wave = if self.x.native.wave64 { 64 } else { 32 };
         let widenable = matches!(self.x.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() <= wave)
             && !(self.x.native.wave64 && host_uses_wave32())
             && !LANE_PAIRS.get()
             && !LOCAL_WAVES.get()
+            && !amd_split_joins()
             && self.whole_blocks.is_some();
         if !widenable || SPLIT_JOINS.get() {
             return Ok(true);
@@ -10413,11 +10499,14 @@ impl<'a> Lower<'a> {
             }
         }
         if let Some((rows, banks)) = masks {
-            // Row (16 lanes) and bank (4 lanes of a row) write masks.
+            // Row (16 lanes, 0..3 across the 64-lane console wave) and bank
+            // (4 lanes of a row) write masks. Must use `console_lane()` so
+            // lanes 32..63 on wave32 test row_mask bits 2..3 instead of 0..1.
+            let clane = self.console_lane();
             let (four, two, three) = (k(self, 4), k(self, 2), k(self, 3));
-            let ri = self.s.m.bin(c, Bin::LShr, lane, four);
+            let ri = self.s.m.bin(c, Bin::LShr, clane, four);
             let ri = self.s.m.bin(c, Bin::And, ri, three);
-            let bi = self.s.m.bin(c, Bin::LShr, lane, two);
+            let bi = self.s.m.bin(c, Bin::LShr, clane, two);
             let bi = self.s.m.bin(c, Bin::And, bi, three);
             let (rm, bm) = (k(self, u32::from(rows)), k(self, u32::from(banks)));
             let rb = self.s.m.bin(c, Bin::LShr, rm, ri);
@@ -13284,7 +13373,7 @@ impl<'a> Lower<'a> {
         if uav && op != 66 {
             return Err("sampling a UAV");
         }
-        let int_load = !sample && !*d16 && self.image_load_read_as_int(inst);
+        let int_load = !sample && !*d16 && int_image_loads() && self.image_load_read_as_int(inst);
         let load_props = if int_load {
             (kind | if uav { 0x1000 } else { 0 }, 0x405)
         } else {

@@ -91,6 +91,9 @@ fn host_values(hash: &mut blake3::Hasher) {
         u8::from(larp_shader::emit::host_uses_wave32()),
         u8::from(larp_shader::emit::bvh_fences_enabled()),
         u8::from(larp_shader::emit::heap_first_lane()),
+        // LaLarp, under Wine: integer image loads as integers, one return block.
+        u8::from(larp_shader::emit::int_image_loads()),
+        u8::from(larp_shader::emit::single_return()),
     ]);
     // And the widest waves the host runs: a host of 64-lane waves retries
     // with the 32-lane forms what does not translate for 64.
@@ -268,7 +271,12 @@ pub(crate) fn learn_from_removal(programs: &[u64]) {
         .lines()
         .filter_map(|l| u64::from_str_radix(l.trim(), 16).ok())
         .collect();
-    let new: Vec<u64> = programs.iter().copied().filter(|h| !known.contains(h)).collect();
+    let mut new = Vec::new();
+    for &h in programs {
+        if !known.contains(&h) && !new.contains(&h) {
+            new.push(h);
+        }
+    }
     if new.is_empty() {
         return;
     }

@@ -46,6 +46,13 @@ pub const REVISIONS: &[(&str, u32)] = &[
     ("mesh_counts_exact", 1),
     // `LARP_MESH_EDGE_FLAGS=1`.
     ("mesh_edge_flags", 1),
+    // AMD: a scalar descriptor joined after a per-lane skip made non-uniform, not widened
+    // (`lower::Lower::split_join`).
+    ("amd_split_joins", 1),
+    // Integer image loads as `textureLoad.i32` (`int_image_loads`; LaLarp, on under Wine).
+    ("int_image_loads", 1),
+    // One return block per function, under Wine (`single_return`; larpcity 49e92e1).
+    ("single_return", 1),
 ];
 
 /// Whether this host takes the path of the revision named `name`; one not
@@ -60,6 +67,9 @@ fn takes(name: &str) -> bool {
         "bvh_fences" => lower::bvh_fences_enabled(),
         "mesh_counts_exact" => lower::mesh_counts_exact(),
         "mesh_edge_flags" => super::mesh_edge_flags(),
+        "amd_split_joins" => lower::amd_split_joins(),
+        "int_image_loads" => lower::int_image_loads(),
+        "single_return" => super::single_return(),
         _ => true,
     }
 }

@@ -295,6 +295,21 @@ pub fn set_view_title_limit(null_slot: u32) {
     TITLE_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether a translated function returns from one block only
+/// (`bitcode::Module::single_return`): set under Wine, where vkd3d-proton's
+/// dxil-spirv reads the code. A native D3D12 driver gets the code as before.
+static SINGLE_RETURN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// See [`SINGLE_RETURN`].
+pub fn set_single_return(on: bool) {
+    SINGLE_RETURN.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`SINGLE_RETURN`].
+pub fn single_return() -> bool {
+    SINGLE_RETURN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// See [`TITLE_LIMIT`].
 pub fn view_title_limit() -> u32 {
     TITLE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
@@ -434,12 +449,20 @@ impl Shader {
     pub fn pair_lanes(&mut self, mode: u32) -> Result<(), &'static str> {
         let threads = self.threads.map(|t| t.iter().product::<u32>());
         let group = match (threads, self.wave_size, self.mesh) {
-            (Some(g), Some(64), None) if g % 64 == 0 && self.lds_dwords == 0 && self.lds.is_none() => g,
-            _ => return Err("lane pairs: not a compute program of whole 64-lane waves without group memory"),
+            (Some(g), Some(64), None) if g % 64 == 0 => g,
+            _ => return Err("lane pairs: not a compute program of whole 64-lane waves"),
         };
         let counter = if group > 64 {
-            self.lds_dwords = 1;
-            Some((self.lds(), 0, mode))
+            if self.lds_dwords == 0 && self.lds.is_none() {
+                self.lds_dwords = 1;
+                Some((self.lds(), 0, mode))
+            } else {
+                // (a dword of its own beside the program's group memory)
+                let i32t = self.t.i32;
+                let arr = self.m.array(1, i32t);
+                let g = self.m.global("lds_pairs", arr, 3);
+                Some((g, 0, mode))
+            }
         } else {
             None
         };
@@ -834,6 +857,9 @@ impl Shader {
                     self.flags &= !flag;
                 }
             }
+        }
+        if single_return() {
+            self.m.single_return();
         }
         let mut resources = None;
         let mut bindings = Vec::new();

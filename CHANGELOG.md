@@ -3,6 +3,14 @@
 Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+- Under Wine/Proton on NVIDIA: no `NVRM: Xid 109 (CTX SWITCH TIMEOUT)` / `CardWait` hang in ray-tracing
+  transitions. In-place structure updates keep `ALLOW_COMPACTION` and leave out only their post-build
+  compacted-size query; its answer comes from the last full build (port of gamingwithhomie/larp pull request
+  1690). `LARP_WINE_AS_UPDATE_QUERY=1` keeps the query; Windows unchanged.
+
 ## [2026.12.06-amd-4.3-test1] – 2026-12-06 (pre-release)
 
 Test build for AMD Radeon RX 6000 (RDNA 2), on top of 2026.12.05-amd-4.2. Shader recompile: yes.
