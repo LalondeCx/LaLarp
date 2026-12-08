@@ -2161,6 +2161,11 @@ pub(super) fn amd_split_joins() -> bool {
     host_is_amd() && !HOST_ON_WINE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether [`set_host_wine`] said the layer runs under Wine.
+pub(super) fn host_on_wine() -> bool {
+    HOST_ON_WINE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether [`set_host_amd`] said the host GPU is AMD.
 pub(super) fn host_is_amd() -> bool {
     #[cfg(test)]

@@ -473,6 +473,17 @@ const DEFAULT_NO_LIVE_QUADS: [u64; 5] = [
     0xc10e_7d95_d826_6d2a,
 ];
 
+/// LaLarp: the list under Wine, as before larp-amd 4.6 (a36fdaf). The two programs 4.6
+/// added (35dff73759428365, b37565055f2f7d3b; learned on Windows from amdxc64 device
+/// removals) gave lights flickering with colored noise on an RX 9070 XT under Proton
+/// (RADV), which does not use amdxc64. `LARP_NO_LIVE_QUADS` still names its own list.
+const WINE_NO_LIVE_QUADS: [u64; 3] = [0x43fc_2af1_f709_20f1, 0x59b1_ba49_4f18_c894, 0xc10e_7d95_d826_6d2a];
+
+/// The default list on this host ([`DEFAULT_NO_LIVE_QUADS`], or [`WINE_NO_LIVE_QUADS`] under Wine).
+fn default_no_live_quads() -> &'static [u64] {
+    if lower::host_on_wine() { &WINE_NO_LIVE_QUADS } else { &DEFAULT_NO_LIVE_QUADS }
+}
+
 /// Pixel programs an earlier run on this PC removed the device at (the program of the
 /// command a list stopped at, from device-removed data: `larp_gpu`'s learned list in the
 /// shader cache), set once before the first translation ([`set_learned_no_live_quads`]).
@@ -503,7 +514,7 @@ pub fn learned_takes(container: &[u8]) -> bool {
         && lower::host_is_amd()
         && Container::parse(container).is_ok_and(|c| {
             let h = by_hash::hash(&c);
-            learned(h) && DEFAULT_NO_LIVE_QUADS.binary_search(&h).is_err()
+            learned(h) && default_no_live_quads().binary_search(&h).is_err()
         })
 }
 
@@ -546,7 +557,7 @@ impl NoLiveQuads {
     /// Whether the pixel program `hash` is translated with its killed lanes leaving at the kill.
     fn takes(&self, host_amd: bool, hash: u64) -> bool {
         match self {
-            NoLiveQuads::ByHost => host_amd && DEFAULT_NO_LIVE_QUADS.binary_search(&hash).is_ok(),
+            NoLiveQuads::ByHost => host_amd && default_no_live_quads().binary_search(&hash).is_ok(),
             NoLiveQuads::None => false,
             NoLiveQuads::All => true,
             NoLiveQuads::Named(named) => named.binary_search(&hash).is_ok(),
@@ -558,7 +569,7 @@ impl NoLiveQuads {
     fn key(&self, host_amd: bool) -> Option<String> {
         match self {
             NoLiveQuads::ByHost => host_amd.then(|| {
-                DEFAULT_NO_LIVE_QUADS.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(",")
+                default_no_live_quads().iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(",")
             }),
             NoLiveQuads::None => None,
             NoLiveQuads::All => Some("all".to_owned()),
