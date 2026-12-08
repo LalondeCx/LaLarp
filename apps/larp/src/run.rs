@@ -184,6 +184,7 @@ pub fn run(
     crate::hooks::tint_lookup_exit(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::range_allocator::install(&hash, image.base());
+    crate::hooks::far_textures(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;

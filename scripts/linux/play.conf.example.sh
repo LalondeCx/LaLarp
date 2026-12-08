@@ -19,7 +19,8 @@ MOUNT=""
 CONSOLE=series-x
 # 30, 40 or 60.
 FRAME_RATE=60
-# The game's streaming budget in MB (lower it if the card's memory fills, e.g. 3000); empty for the game's own.
+# The game's streaming budget in MB: lower it if the card's memory fills (e.g. 3000), raise it (up to four times the
+# game's) to keep more texture levels resident on a slow disk; empty for the game's own.
 STREAM_BUDGET=""
 # 1 keeps the intro video.
 INTRO=0

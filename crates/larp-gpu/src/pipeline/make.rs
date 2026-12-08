@@ -811,7 +811,8 @@ fn end_episode() {
     }
     let took = ended.duration_since(e.began);
     if took >= Duration::from_secs(1) {
-        tracing::debug!(
+        // A wait of a second or more is a freeze the player sees: said in a release build too.
+        tracing::info!(
             frames_begun_meanwhile = crate::frame::current().saturating_sub(e.frame),
             first_frame = e.frame,
             s = format_args!("{:.1}", took.as_secs_f64()),

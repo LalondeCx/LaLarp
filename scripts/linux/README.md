@@ -65,6 +65,14 @@ Proton-CachyOS 11.0 (20261015), with a `larp.exe` built from this repository at 
 transfer queue (`RADV_EXPERIMENTAL=transfer_queue`), so copies run on the card's DMA engine. One RX 7900 XTX report
 ([larp #498](https://github.com/larpcity/larp/issues/498)) halved its frame times; it is off until measured on RDNA 4.
 
+**Shader cache.** `larp.sh` raises Mesa's shader cache limit to 32 GB (`MESA_SHADER_CACHE_MAX_SIZE`; set it in the
+shell to change it). Its 1 GB default holds a fraction of the title's ~95,000 pipelines, and vkd3d-proton's pipeline
+blobs leave RADV's compiled code to that cache, so an evicted pipeline compiles again at its first draw: a freeze of
+seconds when an effect first shows. `larp.sh play LARP_WARM_BLOBS=1` once compiles every pipeline with a blob at the
+start (a longer start) and fills the cache for later runs. From
+[PhialsBasement/larp-linux](https://github.com/PhialsBasement/larp-linux) (f954260), as are `LARP_DSTORAGE_MERGE`
+(on by default) and `LARP_FAR_TEXTURE` (opt-in): see `docs/environment-variables.md`.
+
 ## Build larp.exe on Linux
 
 The release `larp.exe` runs as it is, without `larp_pages.so`. To build this tree's (needs `clang`, `lld`, `llvm`, rustup, and the MSVC CRT and

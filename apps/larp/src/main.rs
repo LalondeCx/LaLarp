@@ -118,8 +118,9 @@ enum Command {
         console: Console,
         /// The title's budget for streamed memory (texture levels and
         /// geometry) in MB, in place of the one it sets for the console it
-        /// sees: for a card with less memory than that console. Lower
-        /// only; the title drops levels to fit.
+        /// sees. Lower for a card with less memory than that console (the
+        /// title drops levels to fit); higher keeps more levels resident, for
+        /// a slow disk (at most the pager's arena, four times the title's).
         #[arg(long, value_name = "MB")]
         stream_budget: Option<u64>,
         /// The budget of the card's memory the layer goes by, in MB, in
