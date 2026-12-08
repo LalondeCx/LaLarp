@@ -224,7 +224,7 @@ const _: () = assert!(size_of::<Mode>() == 32);
 /// lists a 1080p mode).
 /// shortcut: not yet the host display's own size; make it so once a title
 /// is seen to render for the mode it is given.
-fn display_size() -> (u32, u32) {
+pub(crate) fn display_size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
         let size = (3840, 2160);

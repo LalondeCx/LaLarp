@@ -61,6 +61,10 @@ Proton-CachyOS 11.0 (20261015), with a `larp.exe` built from this repository at 
 `options.ini` is not read on Linux (it is read by `launch.ps1`): its settings are `play.conf`'s `CONSOLE`,
 `FRAME_RATE`, `STREAM_BUDGET` and the `LARP_*` switches in `SWITCHES` (the example names each one's option).
 
+`TRANSFER_QUEUE=1` in `play.conf` (or `larp.sh play TRANSFER_QUEUE=1` for one run) turns on RADV's experimental
+transfer queue (`RADV_EXPERIMENTAL=transfer_queue`), so copies run on the card's DMA engine. One RX 7900 XTX report
+([larp #498](https://github.com/larpcity/larp/issues/498)) halved its frame times; it is off until measured on RDNA 4.
+
 ## Build larp.exe on Linux
 
 The release `larp.exe` runs as it is, without `larp_pages.so`. To build this tree's (needs `clang`, `lld`, `llvm`, rustup, and the MSVC CRT and

@@ -992,11 +992,25 @@ pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) 
     }
 }
 
-/// Drops `object` once every submission running now has finished: at once
-/// if none is.
+/// Minimum retirement submission number while `larp-queue` holds an enqueued
+/// submission or present that has not yet incremented `STARTED`: strictly above
+/// `finished` even when `started == finished`.
+#[inline]
+pub(crate) fn safe_async_retire_target(started: u64, finished: u64) -> u64 {
+    started.max(finished) + 1
+}
+
+/// Drops `object` once every submission running now (or queued on `larp-queue`)
+/// has finished: at once only if none is running and none is queued.
 pub(crate) fn retire<T: 'static>(object: T) {
     let started = STARTED.load(Ordering::Acquire);
-    if started <= FINISHED.load(Ordering::Acquire) {
+    let finished = FINISHED.load(Ordering::Acquire);
+    let target = if crate::queue::has_pending_async_work() {
+        safe_async_retire_target(started, finished)
+    } else {
+        started
+    };
+    if target <= finished {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
         return;
@@ -1005,7 +1019,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
     RETIRED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((started, Retired(Box::new(object))));
+        .push((target, Retired(Box::new(object))));
 }
 
 /// Bounded background reaper for release-only GPU objects (upload buffers,
@@ -1020,7 +1034,13 @@ const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     let started = STARTED.load(Ordering::Acquire);
-    if started <= FINISHED.load(Ordering::Acquire) {
+    let finished = FINISHED.load(Ordering::Acquire);
+    let target = if crate::queue::has_pending_async_work() {
+        safe_async_retire_target(started, finished)
+    } else {
+        started
+    };
+    if target <= finished {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
         return;
@@ -1029,7 +1049,7 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     RETIRED_RELEASE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((started, bytes, Box::new(object)));
+        .push((target, bytes, Box::new(object)));
 }
 
 fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>> {
@@ -5659,6 +5679,7 @@ pub(crate) fn settle_now(why: usize) {
     if !late() {
         return;
     }
+    crate::queue::flush_async_if_external();
     let Some(host) = host() else {
         return;
     };
@@ -6923,6 +6944,22 @@ impl Host {
         self.copy_send_refs(number, &refs);
     }
 
+    /// Signals `self.copy_fence` immediately on `self.copy_queue` behind the
+    /// copy command lists just submitted (under `self.submitted`), so PCIe DMA
+    /// completion advances `copy_fence` while CPU preparation continues and
+    /// `Host::behind_copies` sees `GetCompletedValue() >= value` without
+    /// injecting a GPU-side cross-queue `Wait`.
+    fn signal_copy_queue_now(&self) {
+        let value = self.copy_sent.load(Ordering::Acquire) + 1;
+        // SAFETY: our copy queue and its fence, serialized under `self.submitted`.
+        if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
+            fail(format_args!("the copy queue's fence could not be signalled ({e})"));
+        }
+        self.copy_sent.store(value, Ordering::Release);
+        COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
+        COPIES_UNSIGNALLED.store(false, Ordering::Relaxed);
+    }
+
     pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
         let _zone = larp_tracy::zone!("copy_send");
         if copies.is_empty() {
@@ -7021,12 +7058,17 @@ impl Host {
                     }
                 }
                 COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
-                COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+                if crate::perf_flags::opt_early_copy_flush() {
+                    self.signal_copy_queue_now();
+                } else {
+                    COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+                }
                 return;
             }
             // Reuse the already-open base list for the first fallback run.
             first_list = Some((lease, list));
         }
+        let early_signal = crate::perf_flags::opt_early_copy_flush();
         for run in &mut runs {
             let Some((lease, list)) = first_list.take().or_else(|| self.copy_list()) else {
                 fail(format_args!("no list for the copy queue"));
@@ -7052,7 +7094,12 @@ impl Host {
                 }
             }
             COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
-            COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+            if !early_signal {
+                COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+            }
+        }
+        if early_signal && !runs.is_empty() {
+            self.signal_copy_queue_now();
         }
     }
 
@@ -9448,6 +9495,30 @@ impl Host {
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
         self.object_send(this_submission);
+        let early_copy_flush = crate::perf_flags::opt_early_copy_flush();
+        if early_copy_flush {
+            // Kick copy-queue DMA (`pieces`, `small_send`, `heapfeed`) and
+            // streamed `texture_send` up front so PCIe DMA overlaps CPU
+            // preparation (`ask_once`, `run_deferred`, `prelude`, `batch.flush`,
+            // `take_snapshots`) instead of starting right before `behind_copies`.
+            if !crate::perf_flags::opt_copy_batch() {
+                crate::submitzones::to(crate::submitzones::Place::PiecesSend);
+                self.pieces_send(this_submission);
+            }
+            crate::submitzones::to(crate::submitzones::Place::TextureSend);
+            self.texture_send(this_submission);
+            crate::submitzones::to(crate::submitzones::Place::SmallSend);
+            if crate::perf_flags::opt_copy_batch() {
+                self.small_and_heap_send(this_submission);
+            } else {
+                if crate::shadow::owned_sends_waiting() {
+                    self.small_send(this_submission);
+                }
+                if crate::heapfeed::queued() {
+                    crate::heapfeed::send(self, this_submission);
+                }
+            }
+        }
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -9659,14 +9730,16 @@ impl Host {
         }
         // The pieces' uploads (`crate::pieces`): ahead of everything of
         // this submission (merged into `small_and_heap_send` when copy batching is ON).
-        if !crate::perf_flags::opt_copy_batch() {
+        if !early_copy_flush && !crate::perf_flags::opt_copy_batch() {
             crate::submitzones::to(crate::submitzones::Place::PiecesSend);
             self.pieces_send(this_submission);
         }
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
-        crate::submitzones::to(crate::submitzones::Place::TextureSend);
-        self.texture_send(this_submission);
+        if !early_copy_flush {
+            crate::submitzones::to(crate::submitzones::Place::TextureSend);
+            self.texture_send(this_submission);
+        }
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -12703,7 +12776,68 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+/// The swap chain's buffers: three, or what `LARP_SWAP_BUFFERS` asks (2 to
+/// 4). With frame generation two pictures or more are presented to each of
+/// the title's, and with two buffers a present of ours waited for a buffer
+/// to come free, under the presenting side's lock, which the title's present
+/// waits for (`crate::dlssfg`): the frame it ends waited with it.
+fn buffers() -> u32 {
+    static BUFFERS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BUFFERS.get_or_init(|| {
+        let asked = std::env::var("LARP_SWAP_BUFFERS").ok();
+        match asked.as_deref().map(str::trim).map(str::parse::<u32>) {
+            None => 3,
+            Some(Ok(n)) if (2..=4).contains(&n) => n,
+            Some(_) => {
+                tracing::warn!("swap chain: LARP_SWAP_BUFFERS={} is not 2 to 4; 3 are made", asked.unwrap_or_default());
+                3
+            }
+        }
+    })
+}
+
+fn parse_max_frame_latency(raw: Option<&str>, unpaced: bool) -> Option<usize> {
+    match raw.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => None,
+        Some(v) if !v.is_empty() => v.parse::<usize>().ok().map(|n| n.clamp(1, 4)).or_else(|| unpaced.then_some(1)),
+        _ => unpaced.then_some(1),
+    }
+}
+
+/// How many frames we presented may still be on the card when the next is
+/// presented (`LARP_MAX_FRAME_LATENCY`: `0`/`off` none, `1` to `4`; unset, `1`
+/// where Reflex does not pace the title, which is always on AMD). Without
+/// Reflex's sleep nothing bounds how far the title runs ahead of the card,
+/// and frames queue behind each other. From larpcity/larp PR #1962.
+fn max_frame_latency() -> Option<usize> {
+    static CAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let unpaced = !crate::reflex::sleeping();
+        let cap = parse_max_frame_latency(std::env::var("LARP_MAX_FRAME_LATENCY").ok().as_deref(), unpaced);
+        tracing::info!(
+            max_in_flight = cap.unwrap_or(0),
+            unpaced,
+            "swap chain: presented frames the card may still hold (LARP_MAX_FRAME_LATENCY)"
+        );
+        cap
+    })
+}
+
+/// Drops the presents that have landed (`finished`), then the oldest one if
+/// `max_in_flight` or more are still in the air: the one to wait for.
+fn pop_excess_present_flight(
+    flights: &mut std::collections::VecDeque<u64>,
+    finished: u64,
+    max_in_flight: usize,
+) -> Option<u64> {
+    while flights.front().is_some_and(|&f| f <= finished) {
+        flights.pop_front();
+    }
+    if max_in_flight == 0 {
+        return None;
+    }
+    (flights.len() >= max_in_flight).then(|| flights.pop_front()).flatten()
+}
 
 /// Whether the swap chain was made to present without waiting for the
 /// screen's refresh and with tearing allowed (the system says it can:
@@ -12735,6 +12869,9 @@ struct Presenter {
     /// present in the air, and the submission it last flew as (it is used
     /// again once that one has finished).
     ahead: Vec<(HostList, u64)>,
+    /// The submissions our last presents flew as, oldest first, kept to
+    /// bound how many the card may still hold ([`max_frame_latency`]).
+    present_flights: std::collections::VecDeque<u64>,
     hwnd: HWND,
     meter: Meter,
 }
@@ -12905,7 +13042,9 @@ impl Meter {
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
         if let Some(before) = self.presented.replace(now) {
-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            let us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
+            self.intervals.push(us);
+            crate::watch::note_frame_us(u64::from(us));
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -12923,6 +13062,7 @@ impl Meter {
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
+        crate::dlssfg::line();
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
@@ -13295,6 +13435,13 @@ impl Host {
             .collect();
         let own = (desc.Width as u32, desc.Height);
         let (width, height) = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
+        // Present no larger than the monitor (`present_max`, `present_size`): the console
+        // build's interface plane is 3840x2160 whatever mode it is given, so on a 1080p panel
+        // the swap chain was made at 4K and the desktop downscaled every frame. A picture
+        // bigger than the monitor is drawn into a swap chain of the monitor's size through
+        // `planes`' stretch sampler - the path below for a picture and a buffer of different
+        // sizes - instead of copied 1:1 into a 4K back buffer.
+        let (width, height) = present_size((width, height), present_max());
         // The first plane is copied where it has the picture's size and no
         // exposure adjustment is active; otherwise it is drawn through `planes`.
         let whole = own == (width, height)
@@ -13313,6 +13460,26 @@ impl Host {
             }
         }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        // The window the swap chain was made for can be destroyed after it
+        // (#1325: the title's first window went at frame 3 and another took
+        // its place). Presents to a dead window show nothing, so the visible
+        // one stayed white: make the swap chain again for the current window.
+        if let Some(p) = presenter.as_ref()
+            && !window_alive(p.hwnd)
+        {
+            tracing::warn!(
+                hwnd = format_args!("{:p}", p.hwnd.0),
+                frame,
+                "swap chain: its window was destroyed; making it again for the title's current window"
+            );
+            // As before a resize: nothing of ours still holds a back buffer.
+            settle_now(WHY_SYNC);
+            crate::dlssfg::before_resize();
+            // Not the window shown in any more: until a swap chain is made
+            // for another, the helpers that read it find none.
+            SHOWN_IN.store(0, Ordering::Release);
+            *presenter = None;
+        }
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
                 Ok(p) => Some(p),
@@ -13326,11 +13493,12 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            p.present_flights.clear();
             crate::dlssfg::before_resize();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, swap_chain_flags())
+                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
             };
             match resized {
                 Ok(()) => {
@@ -13472,11 +13640,28 @@ impl Host {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
             {
+                // Frame generation paces its own presents.
+                let pace = late() && crate::dlssfg::asked_count() == 0 && !crate::xefg::on();
+                match max_frame_latency().filter(|_| pace) {
+                    Some(max_in_flight) => loop {
+                        let finished = FINISHED.load(Ordering::Acquire);
+                        let Some(oldest) = pop_excess_present_flight(&mut p.present_flights, finished, max_in_flight)
+                        else {
+                            break;
+                        };
+                        let _zone = larp_tracy::zone!("present: wait for an earlier present to land");
+                        relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= oldest);
+                    },
+                    None => p.present_flights.clear(),
+                }
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 crate::xefg::before_present();
                 presented(p.swap_chain.Present(0, present_flags()));
                 crate::xefg::after_present();
+                if pace && flown != 0 && max_frame_latency().is_some() {
+                    p.present_flights.push_back(flown);
+                }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
@@ -13499,6 +13684,12 @@ impl Host {
             Some(hwnd) => hwnd,
             None => window(width, height)?,
         };
+        // The largest size the swap chain may have: the monitor this window is on, so a
+        // picture bigger than it is drawn down into the back buffers instead of copied
+        // 1:1 at its own (larger) size and downscaled by the desktop.
+        let (max_w, max_h) = monitor_size(hwnd).unwrap_or_else(crate::dxgi::display_size);
+        PRESENT_MAX.store(((max_w as u64) << 32) | max_h as u64, Ordering::Relaxed);
+        tracing::info!(width = max_w, height = max_h, "present: no larger than the monitor");
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
         unsafe {
@@ -13554,7 +13745,7 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: buffers(),
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
@@ -13622,6 +13813,7 @@ impl Host {
                 height,
                 format = format.0,
                 tearing = TEARING.load(Ordering::Relaxed),
+                buffers = buffers(),
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
@@ -13632,10 +13824,69 @@ impl Host {
                 format,
                 copy,
                 ahead: Vec::new(),
+                present_flights: std::collections::VecDeque::new(),
                 hwnd,
                 meter: Meter::new(),
             })
         }
+    }
+}
+
+/// Whether `hwnd` still names a window (`IsWindow`).
+fn window_alive(hwnd: HWND) -> bool {
+    // SAFETY: `IsWindow` takes any handle and only asks whether it is a window.
+    unsafe { IsWindow(Some(hwnd)) }.as_bool()
+}
+
+/// The size to present `picture` at on a monitor of `display` pixels: the picture
+/// itself, or the monitor's size where the picture is larger. The console build
+/// presents its interface plane at 3840x2160 whatever mode it is given, so on a
+/// smaller panel the swap chain would otherwise be made at the plane's size and the
+/// desktop would downscale every frame.
+fn present_size(picture: (u32, u32), display: (u32, u32)) -> (u32, u32) {
+    if picture.0 > display.0 || picture.1 > display.1 {
+        display
+    } else {
+        picture
+    }
+}
+
+#[cfg(test)]
+mod present_size_tests {
+    use super::present_size;
+
+    #[test]
+    fn clamps_only_a_picture_larger_than_the_monitor() {
+        // The console's 4K interface plane on a 1080p panel.
+        assert_eq!(present_size((3840, 2160), (1920, 1080)), (1920, 1080));
+        // Already the monitor's size: untouched (the 4K-panel case).
+        assert_eq!(present_size((3840, 2160), (3840, 2160)), (3840, 2160));
+        // Smaller than the monitor: untouched.
+        assert_eq!(present_size((1920, 1080), (2560, 1440)), (1920, 1080));
+        // One axis larger is enough.
+        assert_eq!(present_size((3440, 1440), (2560, 1440)), (2560, 1440));
+        // A 720p picture on a 1080p panel keeps its own size.
+        assert_eq!(present_size((1280, 720), (1920, 1080)), (1280, 720));
+    }
+}
+
+/// The size of the monitor `hwnd` is on, in pixels: the swap chain is made for it.
+/// `None` where the monitor cannot be named (the caller falls back to the display the
+/// console reports).
+fn monitor_size(hwnd: HWND) -> Option<(u32, u32)> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    // SAFETY: the monitor is looked up from a live window; `info` is plain data that
+    // lives past the call.
+    unsafe {
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info).as_bool() {
+            return None;
+        }
+        let r = info.rcMonitor;
+        (r.right > r.left && r.bottom > r.top).then(|| ((r.right - r.left) as u32, (r.bottom - r.top) as u32))
     }
 }
 
@@ -13664,6 +13915,22 @@ fn title_window() -> Option<HWND> {
 
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The largest size to present at, `(width << 32) | height`: the monitor the swap
+/// chain's window is on, filled in when the swap chain is made. `0` until then, and
+/// where the monitor cannot be named ([`crate::dxgi::display_size`] answers).
+static PRESENT_MAX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The largest size to present at: [`PRESENT_MAX`], or the display the console
+/// reports while the swap chain has not been made yet.
+fn present_max() -> (u32, u32) {
+    let packed = PRESENT_MAX.load(Ordering::Relaxed);
+    if packed == 0 {
+        crate::dxgi::display_size()
+    } else {
+        ((packed >> 32) as u32, packed as u32)
+    }
+}
 
 /// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
 pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
@@ -14199,7 +14466,9 @@ fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
 /// before them say (`HostList::note_op`, `HostList::note_program`: with
 /// device-removed data on).
 fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
-    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER;
+    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| {
+        *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER || *op == D3D12_AUTO_BREADCRUMB_OP_BARRIER
+    };
     let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
     let to = history[done..]
         .iter()
@@ -14466,8 +14735,12 @@ fn switch_borderless(hwnd: HWND) {
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
         };
         let exact = env_on("LARP_BORDERLESS_EXACT");
-        let avoid_direct_flip =
-            !exact && (OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed) || env_on("LARP_NO_TEARING") || env_on("LARP_BORDERLESS_COMPOSED"));
+        // Under Wine the window covers its monitor exactly: winex11 sets
+        // _NET_WM_STATE_FULLSCREEN only for a window that covers its whole monitor,
+        // and there is no DWM to keep out of Direct Flip (larpcity/larp #1650).
+        let avoid_direct_flip = !exact
+            && !on_wine()
+            && (OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed) || env_on("LARP_NO_TEARING") || env_on("LARP_BORDERLESS_COMPOSED"));
         // To stay in DWM Composed Flip the window must not match the monitor exactly: it is made
         // 1 px taller than the monitor, not shorter, so that no row of the monitor is left
         // uncovered (1 px shorter showed the taskbar's top row under the picture, on a
@@ -14545,5 +14818,42 @@ fn pump() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+#[cfg(test)]
+mod present_pacer_tests {
+    use std::collections::VecDeque;
+
+    use super::{parse_max_frame_latency, pop_excess_present_flight};
+
+    #[test]
+    fn max_frame_latency_parses_defaults_and_overrides() {
+        assert_eq!(parse_max_frame_latency(None, false), None);
+        assert_eq!(parse_max_frame_latency(None, true), Some(1));
+        assert_eq!(parse_max_frame_latency(Some("0"), true), None);
+        assert_eq!(parse_max_frame_latency(Some("off"), true), None);
+        assert_eq!(parse_max_frame_latency(Some("2"), false), Some(2));
+        assert_eq!(parse_max_frame_latency(Some("9"), true), Some(4));
+    }
+
+    #[test]
+    fn present_flight_queue_waits_only_for_unlanded_presents() {
+        let mut flights = VecDeque::from([10, 20]);
+        assert_eq!(pop_excess_present_flight(&mut flights, 12, 1), Some(20));
+        assert!(flights.is_empty());
+        let mut flights = VecDeque::from([10, 20]);
+        assert_eq!(pop_excess_present_flight(&mut flights, 25, 1), None);
+        let mut flights = VecDeque::from([10, 20]);
+        assert_eq!(pop_excess_present_flight(&mut flights, 12, 2), None);
+        assert_eq!(flights.len(), 1);
+    }
+
+    #[test]
+    fn safe_async_retire_target_stays_strictly_above_finished() {
+        assert_eq!(super::safe_async_retire_target(0, 0), 1);
+        assert_eq!(super::safe_async_retire_target(42, 42), 43);
+        assert_eq!(super::safe_async_retire_target(45, 42), 46);
+        assert_eq!(super::safe_async_retire_target(40, 42), 43);
     }
 }

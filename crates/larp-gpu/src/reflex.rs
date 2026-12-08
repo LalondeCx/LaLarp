@@ -162,6 +162,11 @@ pub fn status() -> String {
     }
 }
 
+/// Whether Reflex runs: its sleep paces the title's ticks (NVIDIA only).
+pub(crate) fn sleeping() -> bool {
+    api().is_some()
+}
+
 /// The calls while the mode is on. A change of what is asked for is given
 /// to the driver first.
 fn api() -> Option<&'static Api> {

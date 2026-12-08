@@ -32,6 +32,7 @@ FRAME_RATE=60        # 30, 40, 60
 STREAM_BUDGET=""     # MB, empty for the game's own
 INTRO=0              # 1 keeps the intro video
 DRIVER_JSON=""       # a Vulkan ICD json to use instead of the system's (e.g. a patched RADV)
+TRANSFER_QUEUE=0     # 1: RADV's experimental SDMA transfer queue for copies (RADV_EXPERIMENTAL=transfer_queue)
 SWITCHES=""          # extra NAME=value environment for larp.exe (LARP_* switches, RADV_*, ...)
 [ -f "$CONF" ] && . "$CONF"
 
@@ -87,6 +88,14 @@ export LARP_FRAME_RATE=$FRAME_RATE
 export LARP_DLSS_PATH=$(win "$LARP_DIR/bin/dlss") LARP_FSR_PATH=$(win "$LARP_DIR/bin/fsr")
 # shellcheck disable=SC2086
 for kv in $SWITCHES "$@"; do case "$kv" in *=*) export "$kv";; esac; done
+# RADV's own transfer (SDMA) queue, so vkd3d-proton's copy queue runs on the DMA engine (larpcity/larp #498: one
+# RX 7900 XTX went from 39-43 ms to 20.5 ms frames). Experimental in Mesa and not yet measured on RDNA 4: opt-in,
+# `larp.sh play TRANSFER_QUEUE=1` for one run.
+if [ "${TRANSFER_QUEUE:-0}" = 1 ]; then
+    case ",${RADV_EXPERIMENTAL:-}," in *,transfer_queue,*) ;; *)
+        export RADV_EXPERIMENTAL=${RADV_EXPERIMENTAL:+$RADV_EXPERIMENTAL,}transfer_queue;; esac
+    echo "radv:   RADV_EXPERIMENTAL=$RADV_EXPERIMENTAL"
+fi
 
 args=(run "$(win "$TITLE_EXE")" --execute)
 [ "$CONSOLE" = series-s ] && args+=(--console series-s)
@@ -99,6 +108,14 @@ echo "title:  $TITLE_EXE, as an Xbox $CONSOLE"
 echo "proton: $PROTON"
 echo "exe:    $EXE"
 echo "log:    $log"
+# A power-saver (or balanced) profile can hold the CPU's clocks far below boost and cost frames while the card idles;
+# a launch outside Steam or gamemode does not change it (from larpcity/larp PR #1924).
+if command -v powerprofilesctl >/dev/null 2>&1; then
+    case "$(powerprofilesctl get 2>/dev/null || true)" in
+        power-saver) echo "warning: power profile is power-saver: the CPU's clocks may be held down (powerprofilesctl set performance)" >&2;;
+        balanced) echo "note:   power profile is balanced; performance can avoid CPU throttling in heavy scenes (powerprofilesctl set performance)" >&2;;
+    esac
+fi
 # While the game runs the PC neither sleeps nor counts as idle.
 inhibit=()
 command -v systemd-inhibit >/dev/null && inhibit=(systemd-inhibit --what=sleep:idle --who=larp "--why=game running")
