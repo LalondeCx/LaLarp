@@ -6,7 +6,7 @@
 //! instructions of `main` in block order.
 
 use std::collections::HashMap;
-use std::hash::Hasher;
+use std::hash::{BuildHasherDefault, Hasher};
 
 pub mod opt;
 mod pairs;
@@ -80,6 +80,9 @@ impl Hasher for FxHasher {
         self.add(i as u64);
     }
 }
+
+/// [`HashMap`] with [`FxHasher`], for lookup tables that are never iterated.
+pub(super) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);

@@ -248,10 +248,17 @@ impl Module {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
+            // `merge` changes no branch target, so the dominator tree holds
+            // until `prune` makes a branch go one way (larpcity #5017).
+            let mut tree = None;
             for _ in 0..4 {
-                let mut changed = self.merge(passes);
+                let mut changed = self.merge(passes, &mut tree);
                 if passes & FOLD != 0 {
-                    changed |= self.prune();
+                    let pruned = self.prune();
+                    if pruned {
+                        tree = None;
+                    }
+                    changed |= pruned;
                 }
                 if !changed {
                     break;
@@ -1158,13 +1165,14 @@ impl Module {
     }
 
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
-    /// dominator tree. Returns whether anything changed.
-    fn merge(&mut self, passes: u32) -> bool {
+    /// dominator tree (`tree`, made here when the caller has none). Returns
+    /// whether anything changed.
+    fn merge(&mut self, passes: u32, tree: &mut Option<Tree>) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
         let effects = self.effects();
-        let tree = self.dominator_tree();
+        let tree = &*tree.get_or_insert_with(|| self.dominator_tree());
         let fixed = (passes & FIXED != 0).then(|| !self.stores_to_buffers());
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
