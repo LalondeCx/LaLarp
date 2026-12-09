@@ -10,7 +10,18 @@
 //! overrun. Commands complete when submitted here.
 //!
 //! Mono 1024-sample convolution streams are computed on the CPU using
-//! partitioned frequency-domain convolution with a 2048-point radix-2 FFT.
+//! partitioned overlap-save frequency-domain convolution with a 2048-point
+//! radix-2 FFT.
+//!
+//! The impulse response's layout is read, not documented: each 1024-frame
+//! partition is 2048 floats, bins 0 to 1023 of the 2048-point spectrum of
+//! that partition zero-padded, real and imaginary interleaved, with bin 0's
+//! imaginary slot holding the real Nyquist bin (a real partition's DC has no
+//! imaginary part). Each block is transformed with the block before it
+//! (`[previous, input]`) and the second half of the inverse kept, which is the
+//! whole linear convolution of the stream with that response (checked against
+//! a direct FIR in the tests). Ported from larpcity #5131 (from VIctory,
+//! GPL-3.0-or-later).
 //! Unsupported stream kinds, channel counts, or block sizes output silence.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -44,6 +55,14 @@ const IFFT_SCALE: f32 = 2.0 / (FFT_SIZE as f32);
 fn convolve_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_DSP_CONVOLVE").is_none_or(|v| v != "0"))
+}
+
+/// Whether convolutions use overlap-save (`LARP_DSP_OVERLAP_SAVE=0`: each block alone,
+/// zero-padded, and no Nyquist bin, as before larpcity #5131; that drops the first half of
+/// every partition and the tail of the block before).
+fn overlap_save_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_DSP_OVERLAP_SAVE").is_none_or(|v| v != "0"))
 }
 
 /// What the computed convolutions are scaled by on top of the title's own gains
@@ -175,6 +194,10 @@ struct ConvolutionState {
     ring: Vec<Complex>,
     ring_head: usize,
     fft_buf: Box<[Complex; FFT_SIZE]>,
+    /// The last block processed: the first half of the next transform.
+    previous: Box<[f32; BLOCK_SIZE]>,
+    /// Overlap-save with the Nyquist bin (see the module header), or the old scheme.
+    overlap_save: bool,
 }
 
 impl ConvolutionState {
@@ -213,25 +236,51 @@ impl ConvolutionState {
             ring: vec![Complex::ZERO; num_partitions * HALF_BINS],
             ring_head: 0,
             fft_buf: Box::new([Complex::ZERO; FFT_SIZE]),
+            previous: Box::new([0.0; BLOCK_SIZE]),
+            overlap_save: overlap_save_on(),
         })
     }
 
     fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
-        for i in 0..BLOCK_SIZE {
-            self.fft_buf[i] = Complex {
-                re: input[i],
-                im: 0.0,
-            };
+        let input = &input[..BLOCK_SIZE];
+        if self.overlap_save {
+            for i in 0..BLOCK_SIZE {
+                self.fft_buf[i] = Complex {
+                    re: self.previous[i],
+                    im: 0.0,
+                };
+                self.fft_buf[BLOCK_SIZE + i] = Complex {
+                    re: input[i],
+                    im: 0.0,
+                };
+            }
+            self.previous.copy_from_slice(input);
+        } else {
+            for i in 0..BLOCK_SIZE {
+                self.fft_buf[i] = Complex {
+                    re: input[i],
+                    im: 0.0,
+                };
+            }
+            self.fft_buf[BLOCK_SIZE..FFT_SIZE].fill(Complex::ZERO);
         }
-        self.fft_buf[BLOCK_SIZE..FFT_SIZE].fill(Complex::ZERO);
 
         fft(&mut self.fft_buf, false);
 
         let head_offset = self.ring_head * HALF_BINS;
         self.ring[head_offset..head_offset + HALF_BINS]
             .copy_from_slice(&self.fft_buf[..HALF_BINS]);
+        if self.overlap_save {
+            // Bin 0 of a real input holds two real bins: DC, and Nyquist in
+            // its imaginary slot (the response's packing).
+            self.ring[head_offset] = Complex {
+                re: self.fft_buf[0].re,
+                im: self.fft_buf[HALF_BINS].re,
+            };
+        }
 
         self.fft_buf[..HALF_BINS].fill(Complex::ZERO);
+        let (mut dc, mut nyquist) = (0.0f32, 0.0f32);
         for k in 0..self.num_partitions {
             let slot = (self.ring_head + self.num_partitions - k) % self.num_partitions;
             let x_part = &self.ring[slot * HALF_BINS..(slot + 1) * HALF_BINS];
@@ -239,11 +288,21 @@ impl ConvolutionState {
             for b in 0..HALF_BINS {
                 x_part[b].mul_add_to(ir_part[b], &mut self.fft_buf[b]);
             }
+            dc += x_part[0].re * ir_part[0].re;
+            nyquist += x_part[0].im * ir_part[0].im;
         }
 
         self.ring_head = (self.ring_head + 1) % self.num_partitions;
 
-        self.fft_buf[HALF_BINS] = Complex::ZERO;
+        if self.overlap_save {
+            self.fft_buf[0] = Complex { re: dc, im: 0.0 };
+            self.fft_buf[HALF_BINS] = Complex {
+                re: nyquist,
+                im: 0.0,
+            };
+        } else {
+            self.fft_buf[HALF_BINS] = Complex::ZERO;
+        }
         for b in 1..HALF_BINS {
             self.fft_buf[FFT_SIZE - b] = self.fft_buf[b].conj();
         }
@@ -578,19 +637,111 @@ mod tests {
         conv.process(&impulse, &mut output, [1.0, 1.0]);
         assert!(output.iter().all(|&s| s.abs() < 1e-6));
 
-        conv.process(&zeros, &mut output, [1.0, 1.0]);
-        for (i, &sample) in output.iter().enumerate() {
-            let n = (BLOCK_SIZE + i) as f32;
-            let expected =
-                2.0 * (2.0 * std::f32::consts::PI * 4.0 * n / FFT_SIZE as f32).cos() * IFFT_SCALE;
-            assert!(
-                (sample - expected).abs() < 1e-5,
-                "delayed sample {i}: got {sample}, expected {expected}"
-            );
+        // The impulse is in two frames (its block's, and the next one's as
+        // the previous block), and bin 4 of both is 1: partition 1 gives the
+        // same output one and two blocks later, and nothing after.
+        for delay in [1, 2] {
+            conv.process(&zeros, &mut output, [1.0, 1.0]);
+            for (i, &sample) in output.iter().enumerate() {
+                let n = (BLOCK_SIZE + i) as f32;
+                let expected = 2.0
+                    * (2.0 * std::f32::consts::PI * 4.0 * n / FFT_SIZE as f32).cos()
+                    * IFFT_SCALE;
+                assert!(
+                    (sample - expected).abs() < 1e-5,
+                    "delayed by {delay}, sample {i}: got {sample}, expected {expected}"
+                );
+            }
         }
 
         conv.process(&zeros, &mut output, [1.0, 1.0]);
         assert!(output.iter().all(|&s| s.abs() < 1e-6));
+    }
+
+    fn next_rand_f32(state: &mut u64) -> f32 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        ((*state >> 40) as f32) * (2.0 / 16_777_216.0) - 1.0
+    }
+
+    /// The 2048-point spectra of `taps` cut into 1024-tap partitions, each
+    /// zero-padded, packed as the title's are read (bins 0 to 1023 real and
+    /// imaginary interleaved, bin 0's imaginary slot the Nyquist bin).
+    fn packed_partitions(taps: &[f64]) -> Vec<f32> {
+        let (cos, sin): (Vec<f64>, Vec<f64>) = (0..FFT_SIZE)
+            .map(|n| {
+                let a = -2.0 * std::f64::consts::PI * n as f64 / FFT_SIZE as f64;
+                (a.cos(), a.sin())
+            })
+            .unzip();
+        let parts = taps.len().div_ceil(BLOCK_SIZE);
+        let mut out = vec![0.0f32; parts * FFT_SIZE];
+        for (p, h) in taps.chunks(BLOCK_SIZE).enumerate() {
+            let part = &mut out[p * FFT_SIZE..(p + 1) * FFT_SIZE];
+            for k in 0..=HALF_BINS {
+                let (mut re, mut im) = (0.0f64, 0.0f64);
+                for (n, &x) in h.iter().enumerate() {
+                    let at = k * n % FFT_SIZE;
+                    re += x * cos[at];
+                    im += x * sin[at];
+                }
+                match k {
+                    0 => part[0] = re as f32,
+                    HALF_BINS => part[1] = re as f32,
+                    _ => (part[2 * k], part[2 * k + 1]) = (re as f32, im as f32),
+                }
+            }
+        }
+        out
+    }
+
+    /// Blocks streamed through the convolution give the direct FIR
+    /// convolution of the whole stream with the taps (times the output scale,
+    /// `IFFT_SCALE * FFT_SIZE`), across partitions, through a tail of silent
+    /// blocks, and with taps whose spectra have a Nyquist part. Fails on the
+    /// pre-#5131 scheme at once (a 1-tap response gives nothing in block 0).
+    #[test]
+    fn streamed_blocks_match_a_direct_fir() {
+        let scale = f64::from(IFFT_SCALE) * FFT_SIZE as f64;
+        let mut rng = 0x0F1E_2D3C_4B5A_6978_u64;
+        for &len in &[1usize, 700, 1024, 2500] {
+            let taps: Vec<f64> = (0..len)
+                .map(|n| {
+                    let alternating = if n % 2 == 0 { 0.3 } else { -0.3 };
+                    (f64::from(next_rand_f32(&mut rng)) + alternating) / (len as f64).sqrt()
+                })
+                .collect();
+            let ir = packed_partitions(&taps);
+            let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+            let mut conv = ConvolutionState::from_desc(&desc).expect("convolution");
+            assert!(conv.overlap_save);
+            let blocks = taps.len().div_ceil(BLOCK_SIZE) + 4;
+            let mut stream: Vec<f32> = Vec::new();
+            let mut out = vec![0.0f32; BLOCK_SIZE];
+            for block in 0..blocks {
+                // Two silent blocks at the end: the tail drains.
+                let input: Vec<f32> = (0..BLOCK_SIZE)
+                    .map(|_| if block + 2 < blocks { next_rand_f32(&mut rng) } else { 0.0 })
+                    .collect();
+                stream.extend_from_slice(&input);
+                conv.process(&input, &mut out, [1.0, 1.0]);
+                let (mut max_err, mut peak) = (0.0f64, 0.0f64);
+                for (i, &got) in out.iter().enumerate() {
+                    let t = block * BLOCK_SIZE + i;
+                    let direct: f64 = (0..taps.len().min(t + 1))
+                        .map(|j| taps[j] * f64::from(stream[t - j]))
+                        .sum::<f64>()
+                        * scale;
+                    max_err = max_err.max((f64::from(got) - direct).abs());
+                    peak = peak.max(direct.abs());
+                }
+                assert!(
+                    max_err <= 1e-4 * peak.max(1.0),
+                    "{len} taps, block {block}: off by {max_err} (peak {peak})"
+                );
+            }
+        }
     }
 
     #[test]
