@@ -65,6 +65,12 @@ Proton-CachyOS 11.0 (20261015), with a `larp.exe` built from this repository at 
 transfer queue (`RADV_EXPERIMENTAL=transfer_queue`), so copies run on the card's DMA engine. One RX 7900 XTX report
 ([larp #498](https://github.com/larpcity/larp/issues/498)) halved its frame times; it is off until measured on RDNA 4.
 
+**FSR frame generation.** AMD's FidelityFX frame generation reads the Windows build and does not start on Windows 10,
+which a Proton prefix reports (larp logs "FSR frame generation: the context could not be made (FidelityFX 6)"). On an
+AMD card with `bin/fsr` present, `larp.sh play` sets Wine's per-program `Version=win11` for `larp.exe` once per prefix
+(`HKCU\Software\Wine\AppDefaults\larp.exe`); nothing else in the prefix changes, and frame generation stays off until
+it is switched on. `WIN11=0` in `play.conf` leaves the prefix alone. From larpcity/larp 41128e8 (v1.3.1 Linux).
+
 **Shader cache.** `larp.sh` raises Mesa's shader cache limit to 32 GB (`MESA_SHADER_CACHE_MAX_SIZE`; set it in the
 shell to change it). Its 1 GB default holds a fraction of the title's ~95,000 pipelines, and vkd3d-proton's pipeline
 blobs leave RADV's compiled code to that cache, so an evicted pipeline compiles again at its first draw: a freeze of

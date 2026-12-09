@@ -34,6 +34,10 @@ DRIVER_JSON=""
 # engine. One RX 7900 XTX report halved its frame times; not yet measured on RDNA 4. Off by default; for one run:
 # larp.sh play TRANSFER_QUEUE=1
 TRANSFER_QUEUE=0
+# AMD FSR frame generation will not start on the Windows 10 a Proton prefix reports; larp.sh tells larp.exe alone
+# (Wine's per-program AppDefaults) it runs on Windows 11, once, on AMD. It only lets frame generation start when you
+# switch it on. 0 leaves the prefix alone.
+WIN11=1
 
 # Extra environment for larp.exe, as options.ini sets it on Windows (docs/environment-variables.md has them all):
 #   LARP_HOST_MAX_WAVE=32        wave_lanes = 32 (try it on an RX 9000 whose picture stays black)
