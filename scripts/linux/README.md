@@ -73,6 +73,13 @@ start (a longer start) and fills the cache for later runs. From
 [PhialsBasement/larp-linux](https://github.com/PhialsBasement/larp-linux) (f954260), as are `LARP_DSTORAGE_MERGE`
 (on by default) and `LARP_FAR_TEXTURE` (opt-in): see `docs/environment-variables.md`.
 
+**Screen blanking.** Gamepad input is not X or Wayland input, so the desktop can blank the screen mid-game. While
+the game runs, `larp.sh` holds `kde-inhibit --power --screenSaver` on KDE (from `kde-cli-tools`) or
+`gnome-session-inhibit` on GNOME, besides `systemd-inhibit`; on X11 without either it switches the X server's
+screensaver and DPMS off with `xset` and puts them back when the game exits (`xset s default +dpms` restores the
+defaults by hand after a crash of the launcher). gamescope is left alone. `INHIBIT_IDLE=0` in `play.conf` (or
+`LARP_LINUX_INHIBIT_IDLE=0` in the environment) turns it off. From larpcity/larp #1726.
+
 ## Build larp.exe on Linux
 
 The release `larp.exe` runs as it is, without `larp_pages.so`. To build this tree's (needs `clang`, `lld`, `llvm`, rustup, and the MSVC CRT and

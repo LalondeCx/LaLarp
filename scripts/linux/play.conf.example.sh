@@ -30,6 +30,9 @@ INTRO=0
 #   DRIVER_JSON="$HOME/.local/share/larp-proton/mesa-local/share/vulkan/icd.d/radeon_icd.x86_64.json"
 # empty for the system's.
 DRIVER_JSON=""
+# 1 keeps the screen from blanking while the game runs (gamepad input does not count as activity): kde-inhibit or
+# gnome-session-inhibit on KDE/GNOME, xset on bare X11. 0 turns it off.
+INHIBIT_IDLE=1
 # 1 turns on RADV's experimental transfer queue (RADV_EXPERIMENTAL=transfer_queue): copies run on the card's DMA
 # engine. One RX 7900 XTX report halved its frame times; not yet measured on RDNA 4. Off by default; for one run:
 # larp.sh play TRANSFER_QUEUE=1

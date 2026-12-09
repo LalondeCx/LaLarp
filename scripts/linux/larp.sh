@@ -124,6 +124,45 @@ fi
 # While the game runs the PC neither sleeps nor counts as idle.
 inhibit=()
 command -v systemd-inhibit >/dev/null && inhibit=(systemd-inhibit --what=sleep:idle --who=larp "--why=game running")
+# Gamepad input is not X or Wayland input, so the desktop's idle timer, screensaver or DPMS can blank the screen
+# mid-game, and Wine's SetThreadExecutionState is a stub, so the title's own request reaches nothing. GNOME and KDE
+# also hold a session inhibitor while the game runs; on X11 without one, the X server's screensaver and DPMS are
+# switched off and put back on exit. gamescope is left alone. INHIBIT_IDLE=0 (conf or environment) turns this off.
+# (From larpcity/larp linux-test #1726, adapted to this launcher: the inhibitor wraps the game's command.)
+INHIBIT_IDLE=${LARP_LINUX_INHIBIT_IDLE:-${INHIBIT_IDLE:-1}}
+xset_restore=""
+if [ "$INHIBIT_IDLE" != 0 ]; then
+    desktop=",$(echo "${XDG_CURRENT_DESKTOP:-}" | tr '[:upper:]:' '[:lower:],'),"
+    session=""
+    case "$desktop" in
+        *,gamescope,*) desktop=gamescope;;
+        *,kde,*) session=kde-inhibit;;
+        *,gnome,*) session=gnome-session-inhibit;;
+    esac
+    [ -n "${GAMESCOPE_WAYLAND_DISPLAY:-}" ] && desktop=gamescope
+    if [ "$desktop" = gamescope ]; then
+        :
+    elif [ -n "$session" ] && command -v "$session" >/dev/null; then
+        if [ "$session" = kde-inhibit ]; then
+            inhibit+=(kde-inhibit --power --screenSaver)
+        else
+            inhibit+=(gnome-session-inhibit --app-id larp --reason "game running" --inhibit idle:suspend)
+        fi
+        echo "idle:   $session keeps the screen on while the game runs"
+    elif [ -n "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ] && command -v xset >/dev/null; then
+        q=$(xset q 2>/dev/null || true)
+        timeout=$(printf '%s\n' "$q" | sed -n 's/.*timeout: *\([0-9]*\) *cycle: *\([0-9]*\).*/\1 \2/p' | head -n1)
+        dpms=$(printf '%s\n' "$q" | grep -q 'DPMS is Enabled' && echo +dpms || echo -dpms)
+        if [ -n "$timeout" ]; then
+            xset_restore="xset s $timeout; xset $dpms"
+            trap 'eval "$xset_restore" 2>/dev/null' EXIT
+            trap 'exit 130' INT TERM HUP
+            xset s off -dpms 2>/dev/null && echo "idle:   X screensaver and DPMS off until the game exits"
+        fi
+    elif [ -n "$session" ]; then
+        echo "idle:   $session is not installed; the screen may blank during gamepad-only play" >&2
+    fi
+fi
 cd "$LARP_DIR" || exit 1
 "${inhibit[@]}" "$SLR/_v2-entry-point" --verb=run -- "$PROTON/proton" runinprefix "$EXE" "${args[@]}" 2>&1 | tee "$log"
 code=${PIPESTATUS[0]}
