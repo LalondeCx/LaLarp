@@ -126,17 +126,37 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     S_OK
 }
 /// Moves the fence to `value` and sets the events that waited for it.
+/// For queue signals the value never regresses: two title queues may
+/// signal out of order (6 from one, then 5 from another, as held and late
+/// signals settle), so the stored value only advances to the greater of the
+/// two and waiters fire against that effective value (larpcity #4998).
 pub(crate) fn set(this: This, value: u64) {
+    store(this, value, false);
+}
+/// The title's own `ID3D12Fence::Signal` from the CPU may move the value
+/// back (D3D12 allows a rewind), so it stores the value as given.
+fn rewind_or_set(this: This, value: u64) {
+    store(this, value, true);
+}
+fn store(this: This, value: u64, may_rewind: bool) {
     let fence = fence(this);
     let mut inline = [0usize; 8];
     let mut inline_len = 0usize;
     let mut overflow: Vec<usize> = Vec::new();
-    {
+    let value = {
         let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
         // Publish `value` and select reached waiters under the same lock so a
         // concurrent D3D12 fence rewind can never let an older signal wake a
         // waiter registered after the rewind.
-        fence.value.store(value, Ordering::Release);
+        // `fetch_max` is a read-modify-write and cannot take a bare
+        // `Release`; `AcqRel` keeps the publish the `Acquire` loads in
+        // `completed`/`value`/`set_event_on_completion` rely on.
+        let value = if may_rewind {
+            fence.value.store(value, Ordering::Release);
+            value
+        } else {
+            fence.value.fetch_max(value, Ordering::AcqRel).max(value)
+        };
         if !waiters.is_empty() {
             waiters.retain(|&(wanted, event)| {
                 let reached = wanted <= value;
@@ -151,7 +171,8 @@ pub(crate) fn set(this: This, value: u64) {
                 !reached
             });
         }
-    }
+        value
+    };
     crate::framewaits::reached(this as usize, value);
     for &event in inline[..inline_len].iter().chain(overflow.iter()) {
         set_event(event);
@@ -159,8 +180,16 @@ pub(crate) fn set(this: This, value: u64) {
         crate::copystat::fence_set(event);
     }
 }
+/// A queue's signal, sent straight on: never moves the value back.
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     set(this, value);
+    // A queue may have waited for it: what it held runs now.
+    crate::queue::release_held(false, crate::queue::Releaser::Fence);
+    S_OK
+}
+/// `ID3D12Fence::Signal`, the title's CPU-side signal: may rewind.
+extern "system" fn cpu_signal(this: This, value: u64) -> HRESULT {
+    rewind_or_set(this, value);
     // A queue may have waited for it: what it held runs now.
     crate::queue::release_held(false, crate::queue::Releaser::Fence);
     S_OK
@@ -183,7 +212,7 @@ static FUNCTIONS: Table<24> = {
     f[7] = object::parent_device as *const (); // 0x38
     f[8] = completed as *const (); // 0x40
     f[9] = set_event_on_completion as *const (); // 0x48
-    f[10] = signal as *const (); // 0x50
+    f[10] = cpu_signal as *const (); // 0x50
     f[11] = creation_flags as *const (); // 0x58
     f[12] = gpu_address as *const (); // 0x60
     Table(f)
@@ -282,8 +311,8 @@ mod tests {
         let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
         assert!(!event.is_null());
 
-        set(out, 9);
-        set(out, 3);
+        rewind_or_set(out, 9);
+        rewind_or_set(out, 3);
         assert_eq!(set_event_on_completion(out, 8, event), S_OK);
         // Must remain unsignaled after rewind to 3.
         let waited = unsafe { WaitForSingleObject(event, 0) };
@@ -293,6 +322,36 @@ mod tests {
         let waited = unsafe { WaitForSingleObject(event, 1_000) };
         assert_eq!(waited, WAIT_OBJECT_0);
         unsafe { CloseHandle(event) };
+        release(out);
+    }
+
+    #[test]
+    fn queue_signal_never_regresses_and_fires_waiter_exactly_once() {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        let mut out: This = std::ptr::null_mut();
+        assert_eq!(create(std::ptr::null_mut(), 0, 0, &FENCE_IIDS[0], &mut out), S_OK);
+        // SAFETY: auto-reset Win32 event, so each firing is consumed by one wait.
+        let ev = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        assert!(!ev.is_null());
+
+        assert_eq!(set_event_on_completion(out, 6, ev), S_OK);
+        assert_eq!(unsafe { WaitForSingleObject(ev, 0) }, WAIT_TIMEOUT);
+
+        set(out, 6);
+        assert_eq!(unsafe { WaitForSingleObject(ev, 1000) }, WAIT_OBJECT_0);
+        assert_eq!(completed(out), 6);
+        assert_eq!(value(out), 6);
+
+        // A later, smaller queue signal must not move the fence back or
+        // fire the waiter again.
+        set(out, 5);
+        assert_eq!(completed(out), 6);
+        assert_eq!(value(out), 6);
+        assert_eq!(unsafe { WaitForSingleObject(ev, 0) }, WAIT_TIMEOUT);
+
+        unsafe { CloseHandle(ev) };
         release(out);
     }
 }
