@@ -9449,6 +9449,28 @@ impl Host {
         relay_wait(why, |line| line.line.is_empty() && !line.settling);
     }
 
+    /// Runs [`sweep`] outside `self.submitted.lock()` before a submission
+    /// starts: immediately when no flights are in the air, or after
+    /// [`SWEEP_SETTLE_MS`] while flights stay in the air. One thread sweeps
+    /// at a time; another that comes meanwhile goes on without waiting
+    /// (larpcity #3986).
+    fn sweep_before_submit(&self, late: bool) {
+        tick();
+        let behind = late && flying();
+        // Before this submission counts as started: what the sweep lets go
+        // of is named by no list. Behind flights the sweep runs without
+        // draining the card: stage::sweep and shadow::let_go_idle guard
+        // in-flight resources via IDLE_FRAMES, refcounts, and deferred
+        // retirement (`retire_release`).
+        static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static SWEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let due = !behind || now_ms() > SWEPT.load(Ordering::Relaxed) + SWEEP_SETTLE_MS;
+        if due && let Some(_guard) = try_enter_sweep(&SWEEPING) {
+            sweep();
+            SWEPT.store(now_ms(), Ordering::Relaxed);
+        }
+    }
+
     /// [`Host::execute`], or with `late` the first half of
     /// [`Host::execute_late`]: the lists are prepared and sent to host
     /// queue `queue` (the graphics queue without `late`), behind the flights
@@ -9469,6 +9491,11 @@ impl Host {
         let _fed = crate::heapfeed::Submitting::to(queue);
         // The profiler's zones of the stages from here to the return.
         let _zones = crate::submitzones::submission();
+        // The sweep runs before the submission lock is taken, so other
+        // submitting threads do not queue behind it (larpcity #3986).
+        crate::submitzones::to(crate::submitzones::Place::Sweep);
+        self.sweep_before_submit(late);
+        crate::submitzones::to(crate::submitzones::Place::Lock);
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -9506,24 +9533,6 @@ impl Host {
             } else {
                 self.settle(&mut submitted, why);
             }
-        }
-        crate::submitzones::to(crate::submitzones::Place::Sweep);
-        tick();
-        let behind = late && flying();
-        // Before this submission counts as started: what the sweep lets go
-        // of is named by no list, and nothing runs now (behind flights the
-        // sweep waits for a submission that finds none in the air: there is
-        // one at every present).
-        static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if !behind {
-            sweep();
-            SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if now_ms() > SWEPT.load(Ordering::Relaxed) + SWEEP_SETTLE_MS {
-            // Run sweep without draining the GPU pipeline: stage::sweep and
-            // shadow::let_go_idle guard in-flight resources via IDLE_FRAMES,
-            // refcounts, and deferred retirement (`retire_release`).
-            sweep();
-            SWEPT.store(now_ms(), Ordering::Relaxed);
         }
         crate::submitzones::to(crate::submitzones::Place::Begin);
         let behind = late && flying();
@@ -15198,5 +15207,49 @@ mod present_pacer_tests {
         assert_eq!(super::safe_async_retire_target(42, 42), 43);
         assert_eq!(super::safe_async_retire_target(45, 42), 46);
         assert_eq!(super::safe_async_retire_target(40, 42), 43);
+    }
+}
+
+/// Takes the sweep flag, or `None` when another thread is sweeping
+/// (larpcity #3986).
+fn try_enter_sweep(flag: &std::sync::atomic::AtomicBool) -> Option<SweepGuard<'_>> {
+    if flag.swap(true, Ordering::Acquire) {
+        None
+    } else {
+        Some(SweepGuard(flag))
+    }
+}
+
+/// Lets the sweep flag go when dropped, also on unwinding.
+struct SweepGuard<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for SweepGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod sweep_guard_tests {
+    use super::try_enter_sweep;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn sweep_guard_rejects_concurrent_reentry_and_unwinds_cleanly() {
+        let flag = AtomicBool::new(false);
+        {
+            let first = try_enter_sweep(&flag);
+            assert!(first.is_some());
+            assert!(flag.load(Ordering::Acquire));
+            assert!(try_enter_sweep(&flag).is_none());
+        }
+        assert!(!flag.load(Ordering::Acquire));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = try_enter_sweep(&flag).expect("flag should be free");
+            panic!("simulated panic in sweep");
+        }));
+        assert!(panicked.is_err());
+        assert!(!flag.load(Ordering::Acquire));
+        assert!(try_enter_sweep(&flag).is_some());
     }
 }
