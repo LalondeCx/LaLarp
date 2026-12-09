@@ -483,6 +483,14 @@ impl Drop for Ended {
         if let Some(heap) = heap()
             && !slots.is_empty()
         {
+            if clear_retired() {
+                for f in &framed {
+                    // Per-frame views describe placed memory inline: their
+                    // title object is never needed (larpcity #5138).
+                    super::host::null_for(&f.view, cpu(heap, f.slot));
+                    super::host::write_shift(heap.shifts.as_deref(), f.index, 0);
+                }
+            }
             for &slot in &slots {
                 heap.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
             }
@@ -799,6 +807,15 @@ impl Hasher for KeyHasher {
     }
 }
 
+/// Whether a retired staging slot's descriptor is replaced by a null view
+/// (and its raw view shift cleared) before the slot goes back to the free
+/// list, so a slot never names a resource that was let go
+/// (`LARP_CLEAR_RETIRED=0`: left as it was, as before larpcity #5138).
+fn clear_retired() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_CLEAR_RETIRED").is_none_or(|v| v != "0"))
+}
+
 /// A kept view: a record's staged view, the one all threads name.
 pub(crate) struct Kept {
     staged: Staged,
@@ -831,6 +848,22 @@ pub(crate) struct Kept {
     texture: Option<super::host::TextureUse>,
     /// Kept by address: the frame of its last use plus one.
     used: AtomicU64,
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if let Some(resource) = &self.staged.resource
+            && clear_retired()
+            && let Some(heap) = heap()
+        {
+            // `Staged::drop` then gives the slot to other threads and
+            // retires the resource: replace the descriptor while both are
+            // still ours. The title object may be gone already, so the null
+            // view's dimension comes from the host resource (larpcity #5138).
+            super::host::null_for_retired(&self.view, cpu(heap, self.staged.slot), resource);
+            super::host::write_shift(heap.shifts.as_deref(), self.staged.index, 0);
+        }
+    }
 }
 
 /// The kept views of table entries, by the entry's index, in pages made at
