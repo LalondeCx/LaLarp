@@ -6684,20 +6684,58 @@ impl Host {
         Some(clock)
     }
 
+    /// Collects leases and held shadows from every finished entry in `pool`
+    /// (`submission <= finished`) and removes at most one finished list for
+    /// immediate reuse. Draining finished `held` vectors out of `pool` avoids
+    /// pinning retired shadows until their list slot happens to be popped.
+    fn take_finished_small<Le, Li, H>(
+        pool: &mut Vec<(u64, Option<Le>, Li, Vec<H>)>,
+        finished: u64,
+    ) -> (Option<Li>, Vec<Le>, Vec<H>) {
+        let mut dropped_leases = Vec::new();
+        let mut dropped_held = Vec::new();
+        let mut reusable_idx = None;
+        for (i, (n, lease, _, held)) in pool.iter_mut().enumerate() {
+            if *n <= finished {
+                if let Some(l) = lease.take() {
+                    dropped_leases.push(l);
+                }
+                if !held.is_empty() {
+                    dropped_held.append(held);
+                }
+                if reusable_idx.is_none() {
+                    reusable_idx = Some(i);
+                }
+            }
+        }
+        let kept = reusable_idx.map(|i| pool.swap_remove(i).2);
+        (kept, dropped_leases, dropped_held)
+    }
+
     /// A list for the sends ahead of a submission ([`Host::small_send`]
     /// and the others), open on one of this thread's allocators: one whose
     /// submission has finished, or a new one. [`keep_small`] keeps it once
     /// it is closed and sent.
     fn small_list(&self) -> Option<Small> {
         let finished = FINISHED.load(Ordering::Acquire);
-        let kept = {
+        let (kept, mut dropped_leases, dropped_held) = {
             let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-            // Those whose submission has finished give their allocators back.
-            for (_, lease, ..) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                *lease = None;
-            }
-            pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
+            Self::take_finished_small(&mut pool, finished)
         };
+        if !dropped_held.is_empty() {
+            reap_now(0, dropped_held);
+        }
+        if !dropped_leases.is_empty() {
+            // If FREE is currently empty, reset one allocator inline so
+            // `allocators::open()` below can reuse it without creating a new
+            // D3D12 command allocator; offload the rest to `larp-reaper`.
+            if !crate::allocators::has_free(crate::allocators::DIRECT) {
+                drop(dropped_leases.pop());
+            }
+            if !dropped_leases.is_empty() {
+                reap_now(0, dropped_leases);
+            }
+        }
         let list = match kept {
             Some(list) => list,
             None => self.closed_list(crate::allocators::DIRECT)?,
@@ -6983,7 +7021,8 @@ impl Host {
         let kept = {
             let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
             // Those whose submission has finished give their allocators back
-            // (dropped outside COPY_LISTS so allocator.Reset() does not hold the lock).
+            // (offloaded to `larp-reaper` outside COPY_LISTS so allocator.Reset()
+            // does not stall the submit thread).
             for (_, lease, _) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
                 if let Some(l) = lease.take() {
                     dropped_leases.push(l);
@@ -6991,7 +7030,14 @@ impl Host {
             }
             pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
         };
-        drop(dropped_leases);
+        if !dropped_leases.is_empty() {
+            if !crate::allocators::has_free(crate::allocators::COPY) {
+                drop(dropped_leases.pop());
+            }
+            if !dropped_leases.is_empty() {
+                reap_now(0, dropped_leases);
+            }
+        }
         let list = match kept {
             Some(list) => list,
             None => self.closed_list(crate::allocators::COPY)?,
@@ -15376,7 +15422,7 @@ mod sweep_guard_tests {
 
 #[cfg(test)]
 mod shared_zeroed_tests {
-    use super::{ZEROED_MOST, host, zeroed_in_heap};
+    use super::{Host, ZEROED_MOST, host, zeroed_in_heap};
     use crate::hostmem::Pool;
 
     /// Up to 1 MiB a host copy is placed and zeroed on the CPU; above, it
@@ -15434,5 +15480,36 @@ mod shared_zeroed_tests {
         // SAFETY: mapped whole, `large` bytes, alive with `committed`.
         let bytes = unsafe { std::slice::from_raw_parts(data, large as usize) };
         assert!(bytes.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn take_finished_small_drains_all_finished_leases_and_held_while_reusing_one_list() {
+        let mut pool = vec![
+            (10u64, Some("lease-10"), "list-10", vec!["shadow-10a", "shadow-10b"]),
+            (12u64, Some("lease-12"), "list-12", vec!["shadow-12"]),
+            (15u64, Some("lease-15"), "list-15", vec!["shadow-15"]),
+        ];
+
+        // When nothing has finished yet, pool is untouched.
+        let (kept0, leases0, held0) = Host::take_finished_small(&mut pool, 9);
+        assert_eq!(kept0, None);
+        assert!(leases0.is_empty());
+        assert!(held0.is_empty());
+        assert_eq!(pool.len(), 3);
+
+        let (kept, leases, held) = Host::take_finished_small(&mut pool, 12);
+        assert_eq!(kept, Some("list-10"));
+        assert_eq!(leases, vec!["lease-10", "lease-12"]);
+        assert_eq!(held, vec!["shadow-10a", "shadow-10b", "shadow-12"]);
+
+        // Entry 12 remains in pool for future list reuse, with lease and held already drained.
+        // In-flight entry 15 is untouched.
+        assert_eq!(pool.len(), 2);
+        let e12 = pool.iter().find(|(n, ..)| *n == 12).expect("entry 12 kept for list reuse");
+        assert!(e12.1.is_none());
+        assert!(e12.3.is_empty());
+        let e15 = pool.iter().find(|(n, ..)| *n == 15).expect("in-flight entry 15 untouched");
+        assert_eq!(e15.1, Some("lease-15"));
+        assert_eq!(e15.3, vec!["shadow-15"]);
     }
 }

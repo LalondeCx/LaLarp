@@ -104,6 +104,11 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 /// Allocators reset, with no list recorded from them, by kind.
 static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
 
+/// Whether at least one reset allocator of `kind` is currently ready in [`FREE`].
+pub(crate) fn has_free(kind: usize) -> bool {
+    !FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].is_empty()
+}
+
 /// Resets an allocator no lease and no thread holds and keeps it for reuse.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
 fn free(pooled: Arc<Pooled>) {
