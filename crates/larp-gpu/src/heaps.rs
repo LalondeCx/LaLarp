@@ -23,9 +23,12 @@
 //! title memory are read where nothing was written: those in the PC's
 //! memory up to 1 MiB are cut here too, and the CPU zeroes the buffer's
 //! width when it is taken (`Host::shared_zeroed`; write-back memory, so a
-//! memset); larger ones, and those in the card's memory, stay committed
-//! (the fed graphics heap's is placed over a heap of its own, new and
-//! zeroed: `Host::uav_buffer_in_heap`).
+//! memset); so are buffer objects' uploaded copies in the card's memory,
+//! whose every byte of the object goes up before their first use
+//! (`crate::shadow`'s `Shadow::uploaded_copy`, larpcity #5119). Larger ones,
+//! and other copies in the card's memory, stay committed (the fed graphics
+//! heap's is placed over a heap of its own, new and zeroed:
+//! `Host::uav_buffer_in_heap`).
 //!
 //! **A host copy's piece rests** ([`copy_buffer`]). A copy is held by more
 //! than the lists that use it: the table of title buffers, views, a thread's

@@ -44,7 +44,7 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -2164,14 +2164,48 @@ impl Shadow {
         self.uploaded.as_ref()
     }
 
-    /// The copy of the buffer object `object` (`crate::bufobj`): as
-    /// [`Shadow::owned_copy`]'s, a buffer in the card's memory of the
-    /// object's size on 64 KiB, made zeroed, that no CPU maps; counted
-    /// apart from the copies of memory the GPU owns.
+    /// The copy of the buffer object `object` (`crate::bufobj`): a buffer
+    /// in the card's memory of the object's size on 64 KiB that no CPU
+    /// maps, counted apart from the copies of memory the GPU owns.
+    ///
+    /// It is a piece of one of the layer's card heaps (`crate::heaps`,
+    /// pieces up to 32 MiB), not a committed buffer of its own: a committed
+    /// buffer is a kernel allocation, and at a world's first frame the
+    /// recording threads make thousands of these copies (about 5,900, 1.1 s
+    /// of their time, in larpcity #5119's measured run). A piece is not
+    /// zeroed, which this copy does not need: every byte of the object goes
+    /// up to it ahead of the submission that first uses it ([`first_sends`]).
+    /// What differs from a committed buffer is the copy's tail past the
+    /// object to the next 64 KiB, and a copy that got no upload memory
+    /// ([`no_upload`], said). Its piece rests before it is taken again, as
+    /// other host copies' (`crate::heaps::copy_buffer`): views and tables
+    /// may still name it after the last holder lets it go. A copy too large
+    /// for a piece, one the device refuses to place, one made while too many
+    /// pieces rest, or any with `LARP_PLACED_UPLOADED=0`, is committed and
+    /// zeroed, as before.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let host = host()?;
+        let placed = placed_uploaded()
+            .then(|| {
+                crate::heaps::copy_buffer(
+                    &host.device,
+                    crate::heaps::Kind::Card,
+                    crate::hostmem::Pool::Copies,
+                    size,
+                    windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
+                    windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                )
+            })
+            .flatten();
+        let buffer = match placed {
+            Some(buffer) => {
+                UPLOADED_PLACED.store(true, Ordering::Relaxed);
+                buffer
+            }
+            None => host.uav_buffer(crate::hostmem::Pool::Copies, size)?,
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -3869,6 +3903,16 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
 fn no_upload(shadow: &Shadow) {
     if shadow.uploaded.is_some() {
         crate::bufobj::no_upload();
+        // A placed copy is not zeroed: with no first upload its bytes are
+        // whatever its piece held (`Shadow::uploaded_copy`).
+        if UPLOADED_PLACED.load(Ordering::Relaxed) && !UPLOADED_UNFILLED.swap(true, Ordering::Relaxed) {
+            tracing::error!(
+                start = format_args!("{:#x}", shadow.start),
+                len = shadow.len,
+                "buffer objects: an uploaded copy got no first upload, no upload memory; if it is placed its bytes \
+                 are a former buffer's, not zeros (said once; LARP_PLACED_UPLOADED=0 commits them)"
+            );
+        }
     } else if OWNED_UPLOADS[4].fetch_add(1, Ordering::Relaxed) == 0 {
         tracing::warn!(
             start = format_args!("{:#x}", shadow.start),
@@ -3876,6 +3920,18 @@ fn no_upload(shadow: &Shadow) {
             "taken buffer: its bytes could not go up to its copy, no upload buffer"
         );
     }
+}
+
+/// Whether an uploaded copy was placed in a heap ([`Shadow::uploaded_copy`]),
+/// and whether one got no first upload since ([`no_upload`], said once).
+static UPLOADED_PLACED: AtomicBool = AtomicBool::new(false);
+static UPLOADED_UNFILLED: AtomicBool = AtomicBool::new(false);
+
+/// Whether buffer objects' uploaded copies are placed in card heaps
+/// (`LARP_PLACED_UPLOADED=0`: committed, as before larpcity #5119).
+fn placed_uploaded() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_PLACED_UPLOADED").is_none_or(|v| v != "0"))
 }
 
 /// [`owned_upload`] with [`OWNED_SENDS`] held already (`sends`) and the
