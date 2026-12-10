@@ -33,6 +33,7 @@ STREAM_BUDGET=""     # MB, empty for the game's own
 INTRO=0              # 1 keeps the intro video
 DRIVER_JSON=""       # a Vulkan ICD json to use instead of the system's (e.g. a patched RADV)
 TRANSFER_QUEUE=0     # 1: RADV's experimental SDMA transfer queue for copies (RADV_EXPERIMENTAL=transfer_queue)
+WIN11=1              # 0: leave the prefix's Windows version alone (else larp.exe is told Windows 11, for FSR frame generation)
 SWITCHES=""          # extra NAME=value environment for larp.exe (LARP_* switches, RADV_*, ...)
 [ -f "$CONF" ] && . "$CONF"
 
@@ -101,6 +102,25 @@ fi
 # an effect first shows). The cache stays where it is, only its limit is raised; `LARP_WARM_BLOBS=1` for one run
 # fills it at the start (from PhialsBasement/larp-linux f954260).
 export MESA_SHADER_CACHE_MAX_SIZE=${MESA_SHADER_CACHE_MAX_SIZE:-32G}
+# AMD FSR frame generation reads the Windows build and will not start on Windows 10, which a Proton prefix reports
+# (larp logs "FSR frame generation: the context could not be made (FidelityFX 6)"). Tell larp.exe alone it runs on
+# Windows 11 (Wine's per-program AppDefaults Version), once per prefix, on AMD with FSR present. It only lets frame
+# generation start when it is switched on; larp itself never reads the version. `WIN11=0` (or LARP_WIN11=0) skips it.
+# From larpcity/larp 41128e8 (v1.3.1-linux-rc.1).
+has_win11() {
+    [ -f "$1" ] && awk '
+        /^\[/ { inside = (tolower($0) ~ /^\[software\\+wine\\+appdefaults\\+larp\.exe\]/); next }
+        inside && tolower($0) ~ /^"version"="win11"/ { found = 1 }
+        END { exit found ? 0 : 1 }' "$1"
+}
+amd=0
+for v in /sys/class/drm/card*/device/vendor; do [ "$(cat "$v" 2>/dev/null)" = 0x1002 ] && amd=1; done
+if [ "${WIN11:-${LARP_WIN11:-1}}" != 0 ] && [ "$amd" = 1 ] && [ -d "$LARP_DIR/bin/fsr" ] &&
+    ! has_win11 "$STATE/compatdata/pfx/user.reg"; then
+    echo "wine:   reporting Windows 11 to larp.exe for FSR frame generation (WIN11=0 skips this)"
+    slr runinprefix reg.exe add 'HKCU\Software\Wine\AppDefaults\larp.exe' /v Version /t REG_SZ /d win11 /f >/dev/null 2>&1 ||
+        echo "warning: could not set Windows 11 for larp.exe: FSR frame generation may not start" >&2
+fi
 
 args=(run "$(win "$TITLE_EXE")" --execute)
 [ "$CONSOLE" = series-s ] && args+=(--console series-s)
