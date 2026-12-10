@@ -306,13 +306,57 @@ pub(crate) fn whole(class: Class) {
     WHOLE[class as usize].fetch_add(1, Ordering::Relaxed);
 }
 
+/// Dedicated VRAM from which streamed geometry buffers are committed whole
+/// instead of tile-mapped: 14 GiB (larpcity #5499).
+///
+/// 14 GiB rather than 16 takes in 16 GB cards whose driver keeps a few dozen
+/// MiB back (reporting about 16,064-16,338 MiB), and keeps 8-12 GB cards on
+/// tile-mapped buffers.
+const GEOMETRY_WHOLE_VRAM: u64 = 14 << 30;
+
+/// Whether an adapter with `dedicated_vram` bytes commits streamed geometry
+/// buffers whole.
+#[inline]
+fn geometry_whole_fits(dedicated_vram: u64) -> bool {
+    dedicated_vram >= GEOMETRY_WHOLE_VRAM
+}
+
+/// `LARP_GEOMETRY_WHOLE=0`: streamed geometry stays on tile-mapped buffers
+/// on cards with 14 GiB or more too.
+fn geometry_whole_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(
+        &ON,
+        "LARP_GEOMETRY_WHOLE",
+        "streamed geometry committed whole in VRAM on >= 14 GiB cards",
+    )
+}
+
 impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
     /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
-    /// ([`Class::tier`]) or where it cannot be made (said once): the caller makes the buffer
-    /// whole.
+    /// ([`Class::tier`]), for streamed geometry on cards with at least 14 GiB of dedicated
+    /// memory, or where it cannot be made (said once): the caller makes the buffer whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
+        // Streamed geometry on a card with 14 GiB or more: committed whole
+        // instead of tile-mapped. Each `UpdateTileMappings` on the graphics
+        // queue holds the copy queue behind it (`Host::copies_behind_tiles`),
+        // which shows as streaming hitches (larpcity #5499).
+        if class == Class::Geometry && geometry_whole_on() {
+            let vram = host.adapter_memory();
+            if geometry_whole_fits(vram) {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::info!(
+                        vram_mb = vram >> 20,
+                        "streamed geometry: buffers committed whole in VRAM, not tile-mapped \
+                         (dedicated VRAM >= 14 GiB; LARP_GEOMETRY_WHOLE=0 turns this off)"
+                    );
+                });
+                return None;
+            }
+        }
         if tier(&host.device, host.is_amd()) < class.tier() {
             return None;
         }
@@ -663,6 +707,18 @@ pub(crate) fn counts(class: Class) -> Counts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn geometry_whole_threshold_takes_16gb_cards_and_leaves_12gb() {
+        assert!(!geometry_whole_fits(0));
+        assert!(!geometry_whole_fits(8 << 30));
+        assert!(!geometry_whole_fits(12 << 30));
+        assert!(!geometry_whole_fits((14 << 30) - 1));
+        assert!(geometry_whole_fits(14 << 30));
+        assert!(geometry_whole_fits(16_064 << 20));
+        assert!(geometry_whole_fits(16_338 << 20));
+        assert!(geometry_whole_fits(24 << 30));
+    }
 
     #[test]
     fn aligned_width_and_span_chunk_range_guard_overflow() {
