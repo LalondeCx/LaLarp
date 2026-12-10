@@ -17,6 +17,12 @@
 //!   library's file: a header of ours (a tag, the blob's length and a hash
 //!   of it), then the host's blob. A file that is short, of another tag or
 //!   whose hash does not match is counted as damaged and taken as absent.
+//! - [`BlobIndex`] keeps the names of the entries in the folder beside
+//!   them (`blobs-index-v1.txt`), so that a warm start passes over tens of
+//!   thousands of listed pipelines without a metadata call for each. The
+//!   first start after the index was introduced reads the subfolders' names
+//!   once and writes it. `LARP_BLOB_INDEX=0` turns it off (from larpcity
+//!   #5362).
 //! - Entries are written once, by one writer thread below normal priority
 //!   fed by a channel, to a temporary name and renamed when complete: a
 //!   file under an entry's name is always whole. The one lock shared with
@@ -38,9 +44,9 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -331,7 +337,256 @@ fn on_disk(name: &str) -> bool {
     if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
         return true;
     }
-    entries().is_some_and(|dir| std::fs::metadata(path_of(&dir, name)).is_ok_and(|m| m.len() > HEADER as u64))
+    let Some(dir) = entries() else { return false };
+    let known = index();
+    if known.is_some_and(|known| known.contains(name)) {
+        return true;
+    }
+    let present = std::fs::metadata(path_of(&dir, name)).is_ok_and(|m| m.len() > HEADER as u64);
+    if present && let Some(known) = known {
+        known.note(name);
+    }
+    present
+}
+
+/// `LARP_BLOB_INDEX=0`: no [`BlobIndex`]; every warm-start check asks the
+/// drive for the entry's metadata, as before it was introduced.
+fn index_on() -> bool {
+    std::env::var_os("LARP_BLOB_INDEX").is_none_or(|v| v != "0")
+}
+
+/// The index of the entries' folder ([`entries`]), opened on first use:
+/// `None` without a folder or with `LARP_BLOB_INDEX=0`.
+fn index() -> Option<&'static BlobIndex> {
+    static INDEX: OnceLock<Option<BlobIndex>> = OnceLock::new();
+    INDEX
+        .get_or_init(|| {
+            if !index_on() {
+                tracing::info!("pipeline blobs: no index of the entries' names (LARP_BLOB_INDEX=0)");
+                return None;
+            }
+            entries().map(|dir| BlobIndex::open(&dir))
+        })
+        .as_ref()
+}
+
+/// The names of the blobs in the entries' folder ([`on_disk`]): what
+/// [`INDEX_FILE`] holds, read once, then appended as entries are found or
+/// written. Ported from larpcity #5362.
+///
+/// A warm start asks whether each listed pipeline's entry is on disk, one
+/// metadata call each; under Wine every one is a path conversion and a
+/// lookup on the host drive, and a full cache lists about 88,000 of them
+/// (cache-ready 25 s -> 19 s on btrfs with this index). Reading the 256
+/// subfolders' names instead takes seconds, once, after which a hash-set
+/// lookup answers each.
+///
+/// A name the index lacks still gets a metadata call, and is added when it
+/// is there: an index lost, cut short by a kill, or written before this was
+/// introduced never hides an entry. A name the index has but whose file
+/// was deleted passes the warmup over; its first draw reads no blob and
+/// makes it then, as a missing one always has.
+struct BlobIndex {
+    file: PathBuf,
+    names: Mutex<HashSet<String>>,
+    /// Held by whoever appends a name.
+    appending: Mutex<Option<std::fs::File>>,
+    append_failed: AtomicBool,
+}
+
+/// The blob names beside an entries folder's two-hex-digit subfolders, one
+/// 32-hex-digit name a line.
+const INDEX_FILE: &str = "blobs-index-v1.txt";
+
+/// Whether `bytes` are all lower-case hexadecimal, as a blob name's are.
+fn lower_hex(bytes: &[u8]) -> bool {
+    bytes.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+impl BlobIndex {
+    /// The index of `dir`, read from [`INDEX_FILE`] or, the first time,
+    /// built from the names of the subfolders already there.
+    fn open(dir: &Path) -> BlobIndex {
+        let began = Instant::now();
+        let file = dir.join(INDEX_FILE);
+        let mut names = HashSet::new();
+        // A last line cut short by a kill: the file is written again, so
+        // that the next name appended is not run into it.
+        let mut torn = false;
+        let read = match std::fs::read(&file) {
+            Ok(bytes) => {
+                torn = !bytes.is_empty() && !bytes.ends_with(b"\n");
+                for line in bytes.split(|&b| b == b'\n') {
+                    let line = line.strip_suffix(b"\r").unwrap_or(line);
+                    if line.len() == 32
+                        && lower_hex(line)
+                        && let Ok(name) = std::str::from_utf8(line)
+                    {
+                        names.insert(name.to_owned());
+                    }
+                }
+                // An empty or unreadable-looking index is no index: scan
+                // rather than ask for every entry's metadata.
+                !names.is_empty()
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    path = %file.display(),
+                    "pipeline blobs: the names' index is not read, the entries' names are scanned"
+                );
+                false
+            }
+        };
+        let mut scanned = 0;
+        if !read && dir.is_dir() {
+            scan_entries(dir, &mut names);
+            scanned = names.len();
+        }
+        let index = BlobIndex {
+            file,
+            names: Mutex::new(names),
+            appending: Mutex::new(None),
+            append_failed: AtomicBool::new(false),
+        };
+        if scanned > 0 || (read && torn) {
+            index.rewrite();
+        }
+        let count = index.names.lock().unwrap_or_else(|e| e.into_inner()).len();
+        tracing::info!(
+            entries = count,
+            scanned,
+            ms = began.elapsed().as_millis() as u64,
+            "pipeline blobs: the names of the entries are indexed"
+        );
+        index
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.names.lock().unwrap_or_else(|e| e.into_inner()).contains(name)
+    }
+
+    /// Adds `name` to the index and to [`INDEX_FILE`], if it is new. The
+    /// names' lock is not held over the file: a lookup by a worker waits
+    /// for no disk call.
+    fn note(&self, name: &str) {
+        if !self.names.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_owned()) {
+            return;
+        }
+        let mut appending = self.appending.lock().unwrap_or_else(|e| e.into_inner());
+        if appending.is_none() {
+            match std::fs::OpenOptions::new().create(true).append(true).open(&self.file) {
+                Ok(file) => *appending = Some(file),
+                Err(e) => {
+                    if !self.append_failed.swap(true, Relaxed) {
+                        tracing::warn!(
+                            error = %e,
+                            path = %self.file.display(),
+                            "pipeline blobs: an entry is not added to the names' index"
+                        );
+                    }
+                    return;
+                }
+            }
+        }
+        // One write per line, so that a kill leaves at most one torn line,
+        // which the next start skips.
+        let mut line = String::with_capacity(name.len() + 1);
+        line.push_str(name);
+        line.push('\n');
+        if let Some(file) = appending.as_mut()
+            && let Err(e) = std::io::Write::write_all(file, line.as_bytes())
+            && !self.append_failed.swap(true, Relaxed)
+        {
+            tracing::warn!(
+                error = %e,
+                path = %self.file.display(),
+                "pipeline blobs: an entry is not added to the names' index"
+            );
+        }
+    }
+
+    /// Writes the whole index (the first start after it was introduced).
+    fn rewrite(&self) {
+        let names = self.names.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sorted: Vec<&String> = names.iter().collect();
+        sorted.sort_unstable();
+        let mut text = String::with_capacity(sorted.len() * 33);
+        for name in sorted {
+            text.push_str(name);
+            text.push('\n');
+        }
+        drop(names);
+        let tmp = self.file.with_extension(format!("{}.tmp", std::process::id()));
+        let written = self
+            .file
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&tmp, text))
+            .and_then(|()| std::fs::rename(&tmp, &self.file));
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
+            tracing::warn!(
+                error = %e,
+                path = %self.file.display(),
+                "pipeline blobs: the entries' names are not written to their index"
+            );
+        }
+    }
+}
+
+/// Adds the names of the entries already in `dir` to `names`, without a
+/// metadata call each: only the names of its two-hex-digit subfolders. The
+/// subfolders are read side by side (up to eight), a full cache's 256 of
+/// them in a few seconds rather than a quarter of a minute.
+fn scan_entries(dir: &Path, names: &mut HashSet<String>) {
+    let Ok(subfolders) = std::fs::read_dir(dir) else { return };
+    let subfolders: Vec<(String, PathBuf)> = subfolders
+        .flatten()
+        .filter_map(|subfolder| {
+            let first = subfolder.file_name().into_string().ok()?;
+            (first.len() == 2 && lower_hex(first.as_bytes())).then(|| (first, subfolder.path()))
+        })
+        .collect();
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, 8)
+        .min(subfolders.len());
+    if threads <= 1 {
+        scan_subfolders(&subfolders, names);
+        return;
+    }
+    let chunk = subfolders.len().div_ceil(threads);
+    let scanned: Vec<HashSet<String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = subfolders
+            .chunks(chunk)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    let mut found = HashSet::new();
+                    scan_subfolders(chunk, &mut found);
+                    found
+                })
+            })
+            .collect();
+        handles.into_iter().map(|handle| handle.join().unwrap_or_default()).collect()
+    });
+    for found in scanned {
+        names.extend(found);
+    }
+}
+
+/// [`scan_entries`]' work on one run of subfolders.
+fn scan_subfolders(subfolders: &[(String, PathBuf)], names: &mut HashSet<String>) {
+    for (first, path) in subfolders {
+        let Ok(entries) = std::fs::read_dir(path) else { continue };
+        for entry in entries.flatten() {
+            let Ok(rest) = entry.file_name().into_string() else { continue };
+            if rest.len() == 30 && lower_hex(rest.as_bytes()) {
+                names.insert(format!("{first}{rest}"));
+            }
+        }
+    }
 }
 
 /// What [`read`] found for a pipeline.
@@ -361,7 +616,14 @@ fn read(name: &str) -> Found {
                 && &bytes[..8] == TAG
                 && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
                 && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
-            if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
+            if whole {
+                if let Some(known) = index() {
+                    known.note(name);
+                }
+                Found::Blob(Arc::from(&bytes[HEADER..]))
+            } else {
+                Found::Damaged
+            }
         }
     };
     COUNTS.read.add(began.elapsed());
@@ -615,7 +877,11 @@ fn send(job: Job) -> bool {
             for job in jobs {
                 match job {
                     Job::Entry { name, blob, replace } => {
-                        write(&name, &blob, replace);
+                        if write(&name, &blob, replace)
+                            && let Some(known) = index()
+                        {
+                            known.note(&name);
+                        }
                         forget(&name);
                     }
                     Job::Created => {
@@ -639,13 +905,14 @@ fn send(job: Job) -> bool {
 }
 
 /// Writes the entry named `name` (the writer's thread): to a temporary
-/// name beside it, renamed over it when whole.
-fn write(name: &str, blob: &[u8], replace: bool) {
-    let Some(dir) = entries() else { return };
+/// name beside it, renamed over it when whole. Whether an entry of that
+/// name is on disk after it.
+fn write(name: &str, blob: &[u8], replace: bool) -> bool {
+    let Some(dir) = entries() else { return false };
     let _zone = larp_tracy::zone!("pipeline blob: write");
     let path = path_of(&dir, name);
     if !replace && path.is_file() {
-        return;
+        return true;
     }
     let began = Instant::now();
     let tmp = path.with_extension("tmp");
@@ -664,12 +931,14 @@ fn write(name: &str, blob: &[u8], replace: bool) {
         Ok(()) => {
             COUNTS.written.fetch_add(1, Relaxed);
             COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
+            true
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
                 tracing::warn!(error = %e, path = %path.display(), "pipeline blobs: an entry was not written");
             }
+            false
         }
     }
 }
@@ -754,4 +1023,63 @@ fn say(at: &str) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
     say("the diagnostics report");
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new(tag: &str) -> Scratch {
+            let dir = std::env::temp_dir().join(format!("larp-blob-index-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+        fn entry(&self, name: &str) {
+            let path = path_of(&self.0, name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, [0u8; HEADER + 1]).unwrap();
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const PSO: &str = "0123456789abcdef0123456789abcdef";
+    const OTHER: &str = "fedcba9876543210fedcba9876543210";
+
+    #[test]
+    fn a_missing_index_is_scanned_once_and_then_appended() {
+        let scratch = Scratch::new("scan");
+        scratch.entry(PSO);
+        std::fs::write(path_of(&scratch.0, PSO).with_extension("tmp"), b"torn").unwrap();
+        let index = BlobIndex::open(&scratch.0);
+        assert!(index.contains(PSO));
+        let written = std::fs::read_to_string(scratch.0.join(INDEX_FILE)).unwrap();
+        assert_eq!(written, format!("{PSO}\n"));
+
+        index.note(OTHER);
+        index.note(OTHER);
+        drop(index);
+        let reopened = BlobIndex::open(&scratch.0);
+        assert!(reopened.contains(PSO) && reopened.contains(OTHER));
+        let written = std::fs::read_to_string(scratch.0.join(INDEX_FILE)).unwrap();
+        assert_eq!(written.lines().filter(|l| *l == OTHER).count(), 1, "{written:?}");
+    }
+
+    #[test]
+    fn a_torn_or_foreign_line_is_ignored() {
+        let scratch = Scratch::new("torn");
+        std::fs::write(scratch.0.join(INDEX_FILE), format!("{PSO}\r\n{PSO}/{PSO}\nshort\n0123")).unwrap();
+        let index = BlobIndex::open(&scratch.0);
+        assert!(index.contains(PSO));
+        assert_eq!(index.names.lock().unwrap().len(), 1);
+        index.note(OTHER);
+        let written = std::fs::read_to_string(scratch.0.join(INDEX_FILE)).unwrap();
+        assert_eq!(written, format!("{PSO}\n{OTHER}\n"), "the torn line is dropped before appending");
+    }
 }
