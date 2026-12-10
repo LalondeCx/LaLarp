@@ -857,7 +857,7 @@ impl Xma {
             },
         });
         drop(voice);
-        wake_decoder();
+        wake_decoder(index);
     }
 
     fn disable(&self, index: u32) {
@@ -910,15 +910,23 @@ impl Xma {
         taken.takes += 1;
         taken.partial_takes += u32::from(blocks < size);
         drop(taken);
-        wake_decoder();
+        wake_decoder(index);
     }
 
     /// Fill enabled contexts one block per round, releasing the voice's
     /// lock between blocks. Reuse the worker's list between passes.
+    #[cfg(test)]
     fn pump(&self, busy: &mut Vec<u32>) {
+        self.pump_stripe(0, 1, busy);
+    }
+
+    /// [`Xma::pump`] for the slots of one decoder thread: those with
+    /// `index % stride == stripe`. Each thread owns its own slots, so the
+    /// threads never wait on one another's voice locks.
+    fn pump_stripe(&self, stripe: usize, stride: usize, busy: &mut Vec<u32>) {
         let start = Instant::now();
         busy.clear();
-        busy.extend(0..self.slots.len() as u32);
+        busy.extend((stripe..self.slots.len()).step_by(stride.max(1)).map(|i| i as u32));
         let mut active = 0;
         let mut first = true;
         while !busy.is_empty() {
@@ -1172,47 +1180,97 @@ fn voice_log(xma: &Xma) {
     }
 }
 
-/// Starts the decoding thread on the first enabled voice, and has it fill
-/// rings now: a voice just enabled or read from. The thread runs at
-/// `LARP_XMA_PRIORITY=<-2..2>` (not given: above normal). The GPU's
-/// helper and submission threads run above normal too
+/// Starts the decoding threads on the first enabled voice, and has the one
+/// that owns voice `index` fill rings now: a voice just enabled or read
+/// from. The voices are striped over the threads (`index % threads`), so
+/// a burst of voices decodes on several cores at once and no thread waits
+/// on another's locks. `LARP_XMA_THREADS=<1..4>` sets how many (not given:
+/// 3 on 8 or more logical CPUs, 2 on 4-7, 1 below; 1 is the single
+/// decoder thread as before). Ported from larp-xmem 0b224d0.
+///
+/// The threads run at `LARP_XMA_PRIORITY=<-2..2>` (not given: above
+/// normal). The GPU's helper and submission threads run above normal too
 /// (`LARP_HELPER_PRIORITY=1`), and on a CPU of 8 cores their ten-odd
 /// threads starved the decoder: a voice's output ring ran dry under a
 /// submission's load and the audio lagged and stuttered (#1970). At the
 /// helpers' level it takes its turn again; a user of many cores who
 /// rather keeps the decoder out of the way of everything sets 0.
-fn wake_decoder() {
-    static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
-    DECODER
-        .get_or_init(|| {
-            let priority = std::env::var("LARP_XMA_PRIORITY")
-                .ok()
-                .and_then(|v| v.trim().parse::<i32>().ok())
-                .map_or(1, |p| p.clamp(-2, 2));
-            tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY)");
-            std::thread::Builder::new()
-                .name("larp XMA decoder".into())
-                .spawn(move || {
-                    // Denormals flushed, as on the title's threads.
-                    super::placement::console_float_mode();
-                    #[cfg(windows)]
-                    if priority != 0 {
-                        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-                        // SAFETY: this thread's own priority.
-                        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
-                    }
-                    let mut busy = Vec::new();
-                    loop {
-                        #[cfg(feature = "diagnostics")]
-                        voice_log(&xma());
-                        xma().pump(&mut busy);
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
-                    }
-                })
-                .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
-        })
-        .unpark();
+fn wake_decoder(index: u32) {
+    let decoders = XMA_DECODERS.get_or_init(|| {
+        let priority = std::env::var("LARP_XMA_PRIORITY")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .map_or(1, |p| p.clamp(-2, 2));
+        let count = xma_threads();
+        tracing::info!(threads = count, priority, "XMA decoder: threads (LARP_XMA_THREADS, LARP_XMA_PRIORITY)");
+        (0..count)
+            .filter_map(|n| {
+                std::thread::Builder::new()
+                    .name(if count == 1 {
+                        "larp XMA decoder".into()
+                    } else {
+                        format!("larp XMA decoder {n}")
+                    })
+                    .spawn(move || decoder_thread(priority))
+                    .map_err(|e| tracing::warn!(n, %e, "XMA decoder: thread did not start"))
+                    .ok()
+                    .map(|h| h.thread().clone())
+            })
+            .collect()
+    });
+    if !decoders.is_empty() {
+        decoders[index as usize % decoders.len()].unpark();
+    }
+}
+
+/// The decoder threads that started, in stripe order.
+static XMA_DECODERS: OnceLock<Vec<std::thread::Thread>> = OnceLock::new();
+
+/// One decoder thread: its stripe is its place among the threads that
+/// started (known once [`XMA_DECODERS`] is set), so a thread that failed
+/// to start leaves no voices undecoded.
+fn decoder_thread(priority: i32) {
+    // Denormals flushed, as on the title's threads.
+    super::placement::console_float_mode();
+    #[cfg(windows)]
+    if priority != 0 {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+        // SAFETY: this thread's own priority.
+        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+    }
+    #[cfg(not(windows))]
+    let _ = priority;
+    let me = std::thread::current().id();
+    let (stripe, stride) = loop {
+        if let Some(list) = XMA_DECODERS.get() {
+            let stripe = list.iter().position(|t| t.id() == me).unwrap_or(0);
+            break (stripe, list.len().max(1));
+        }
+        std::thread::park_timeout(std::time::Duration::from_millis(1));
+    };
+    let mut busy = Vec::new();
+    loop {
+        #[cfg(feature = "diagnostics")]
+        if stripe == 0 {
+            voice_log(&xma());
+        }
+        xma().pump_stripe(stripe, stride, &mut busy);
+        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
+        std::thread::park_timeout(std::time::Duration::from_millis(2));
+    }
+}
+
+/// Decoder threads: `LARP_XMA_THREADS` (1-4), else by the CPU count.
+fn xma_threads() -> usize {
+    let default = match std::thread::available_parallelism().map_or(4, |n| n.get()) {
+        0..=3 => 1,
+        4..=7 => 2,
+        _ => 3,
+    };
+    std::env::var("LARP_XMA_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(default, |n| n.clamp(1, 4))
 }
 
 /// Runs an XMA command; false for one this does not know.
