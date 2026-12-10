@@ -4703,7 +4703,7 @@ fn search_order(len: usize, next: usize, n: usize) -> impl Iterator<Item = usize
 
 #[cfg(test)]
 mod free_run_tests {
-    use super::{free_run, search_order};
+    use super::*;
 
     fn ring(taken: &str) -> Vec<bool> {
         taken.bytes().map(|b| b == b'x').collect()
