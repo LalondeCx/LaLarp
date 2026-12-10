@@ -1285,6 +1285,28 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 ///
 /// With a `drawn` hold ([`hold_drawn`]) only the first lane is waited for
 /// ([`FIRST_WAITING`]); the rest goes on being made beside the world.
+/// Signalled only when [`WAITING`] or [`FIRST_WAITING`] comes to 0
+/// ([`finished`]), for [`wait_until_all_made`], which polled every 50 ms
+/// (larp-xmem 47cb210, from a larp fork's a6bdc341).
+static DRAINED: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+
+/// Waits until `waiting` reaches 0, signalled on `done` under `lock` by
+/// whoever brings it there ([`finished`]): checked under the lock, so a
+/// signal after the check cannot be missed before the wait.
+fn await_drained(lock: &Mutex<()>, done: &Condvar, waiting: &AtomicU64) {
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while waiting.load(Ordering::Relaxed) > 0 {
+        // (A long timeout only as a guard: the wake is the signal.)
+        held = done.wait_timeout(held, Duration::from_millis(250)).unwrap_or_else(|e| e.into_inner()).0;
+    }
+}
+
+fn wake_drained() {
+    let (lock, drained) = &DRAINED;
+    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    drained.notify_all();
+}
+
 pub fn wait_until_all_made() {
     let began = Instant::now();
     let drawn = hold_drawn();
@@ -1292,9 +1314,8 @@ pub fn wait_until_all_made() {
     let waiting = counted.load(Ordering::Relaxed);
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
-    while counted.load(Ordering::Relaxed) > 0 {
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    // Released at the drain itself, not up to a poll interval past it.
+    await_drained(&DRAINED.0, &DRAINED.1, counted);
     AT_PHASES.store(false, Ordering::Relaxed);
     if drawn {
         tracing::info!(
@@ -1326,9 +1347,14 @@ fn finished(p: &Pending) {
     FINISHED.fetch_add(1, Ordering::Relaxed);
     if p.first.swap(false, Ordering::Relaxed) {
         FIRST_FINISHED.fetch_add(1, Ordering::Relaxed);
-        FIRST_WAITING.fetch_sub(1, Ordering::Relaxed);
+        if FIRST_WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+            wake_drained();
+        }
     }
     if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+        // After the decrement, under DRAINED's lock: a waiter that checked
+        // under the same lock cannot miss it.
+        wake_drained();
         say_drained();
     }
 }
