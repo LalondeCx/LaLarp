@@ -160,6 +160,35 @@ fn finite_lod(value: f32, fallback: f32) -> f32 {
     }
 }
 
+/// The host's level bias for the console description's two, its LOD bias
+/// (word 11) and its secondary LOD bias (word 12): their sum, within what
+/// the host takes (larp-xmem 255065e, from a larp fork's 6c72989).
+///
+/// The console's sampler has both: `LOD_BIAS` (bits 0-13 of word 2, signed
+/// 5.8) and `LOD_BIAS_SEC` (bits 14-19, signed 1.4), each added to the
+/// computed level. The second holds no more than -2 to 1.9375, so a larger
+/// one stops there as the hardware's field does. A word that is no number
+/// is no bias. The title puts its upscaler's bias in the second (its
+/// +0x12B96B0 stores it at +0x30 of the description); left out, textures
+/// are sampled a level or two coarser than it asks under an upscaler.
+/// `LARP_SAMPLER_SECOND_BIAS=0`: the first word alone, as before.
+fn level_bias(first: f32, second: f32) -> f32 {
+    /// `LOD_BIAS_SEC`'s range: six bits, four of them fraction.
+    const SECOND: (f32, f32) = (-2.0, 31.0 / 16.0);
+    let number = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let second = if second_bias_on() { number(second).clamp(SECOND.0, SECOND.1) } else { 0.0 };
+    (number(first) + second).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+}
+
+fn second_bias_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_SAMPLER_SECOND_BIAS").is_none_or(|v| v != "0");
+        tracing::info!(on, "samplers: the console's secondary LOD bias added (LARP_SAMPLER_SECOND_BIAS)");
+        on
+    })
+}
+
 /// The console's sampler description (27 words): flags, magnification,
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
@@ -175,7 +204,7 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: f(11),
+        bias: level_bias(f(11), f(12)),
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
@@ -186,6 +215,34 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A console description with these two bias words and nothing else.
+    fn described(first: f32, second: f32) -> [u32; 27] {
+        let mut words = [0u32; 27];
+        words[11] = first.to_bits();
+        words[12] = second.to_bits();
+        words
+    }
+
+    #[test]
+    fn the_secondary_bias_reaches_the_host_sampler() {
+        // As the title writes its upscaler's bias: the second word alone.
+        assert_eq!(console(&described(0.0, -2.0), false).MipLODBias, -2.0);
+        assert_eq!(console(&described(0.0, -1.585), false).MipLODBias, -1.585);
+        assert_eq!(console(&described(0.0, 0.0), false).MipLODBias, 0.0);
+        assert_eq!(console(&described(0.5, 0.0), false).MipLODBias, 0.5);
+        assert_eq!(console(&described(0.5, -1.5), false).MipLODBias, -1.0);
+    }
+
+    #[test]
+    fn a_bias_stays_within_what_the_hardware_and_the_host_take() {
+        assert_eq!(level_bias(0.0, -2.585), -2.0);
+        assert_eq!(level_bias(0.0, 3.0), 1.9375);
+        assert_eq!(level_bias(-15.0, -2.0), -16.0);
+        assert_eq!(level_bias(15.0, 1.0), 15.99);
+        assert_eq!(level_bias(f32::NAN, -2.0), -2.0);
+        assert_eq!(level_bias(0.5, f32::INFINITY), 0.5);
+    }
 
     #[test]
     fn console_descriptions_decode() {
