@@ -26,6 +26,15 @@ pub(crate) fn opt_copy_batch() -> bool {
     env_bool(&ON, "LARP_OPT_COPY_BATCH", "copy-upload batching & coalescing")
 }
 
+/// `LARP_COALESCE_TEXTURES=0`: the texture events' and mip handles' copy
+/// lists go to the graphics queue in a call each, ahead of the
+/// submission's, instead of in its first call (larp-xmem 77f03d8).
+#[inline]
+pub(crate) fn opt_coalesce_textures() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_COALESCE_TEXTURES", "texture copy lists in the submission's own ExecuteCommandLists")
+}
+
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
