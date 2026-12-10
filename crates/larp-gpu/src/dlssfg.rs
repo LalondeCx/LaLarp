@@ -477,6 +477,10 @@ pub(crate) struct Dispatched {
     pub depth_inverted: bool,
     pub vectors_jittered: bool,
     pub vectors_at_output: bool,
+    /// The `FfxApiResourceState` the title gave `depth` and `vectors` (0: not
+    /// known), the layout to bracket from where the list cannot tell (larpcity #5502).
+    pub depth_state: u32,
+    pub vectors_state: u32,
 }
 
 /// Our copies of a frame's depth and motion vectors. Whoever names them in
@@ -614,18 +618,51 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
-    let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
+    let (Some((depth_copy, _)), Some((vectors_copy, _))) =
+        (crate::resource::host_side(d.depth), crate::resource::host_side(d.vectors))
+    else {
         return;
     };
+    let (depth, vectors) = (&depth_copy.texture, &vectors_copy.texture);
     let Some(copies) = input_copies(depth, vectors) else { return };
     const COPY_SOURCE: u32 = 0x800;
-    crate::list::uses(list, d.depth, COPY_SOURCE);
-    crate::list::uses(list, d.vectors, COPY_SOURCE);
-    // SAFETY: an open host list; the title's two textures in the layouts
-    // it hands them to its upscaler in, which shaders read and so a copy
-    // may (`crate::barriers`); our two, which every list leaves in their
-    // state of rest.
+    if crate::barriers::keep_shader_read_layout() {
+        // Title textures stay in their shader-read layout (larpcity #5502) and are
+        // bracketed to COPY_SOURCE below; their use is told as the shader read.
+        const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+        list.uses(d.depth, &depth_copy, if depth_copy.rest().is_some() { COPY_SOURCE } else { NON_PIXEL_SHADER_RESOURCE });
+        list.uses(d.vectors, &vectors_copy, if vectors_copy.rest().is_some() { COPY_SOURCE } else { NON_PIXEL_SHADER_RESOURCE });
+    } else {
+        crate::list::uses(list, d.depth, COPY_SOURCE);
+        crate::list::uses(list, d.vectors, COPY_SOURCE);
+    }
+    let fallback_for = |title_res: This, ffx_state: u32| -> u32 {
+        let title_layout = if ffx_state == 0 {
+            crate::barriers::LAYOUT_SHADER_RESOURCE
+        } else {
+            crate::barriers::state_layout(crate::fsr::legacy_state(ffx_state))
+        };
+        crate::barriers::made_in(title_layout, crate::resource::depth_and_unordered(title_res))
+    };
+    let (mut to_copy, mut back_from_copy) = crate::barriers::bracket_in_list(
+        list,
+        &depth_copy,
+        fallback_for(d.depth, d.depth_state),
+        crate::barriers::ACCESS_COPY_SOURCE,
+    );
+    let (v_to, v_back) = crate::barriers::bracket_in_list(
+        list,
+        &vectors_copy,
+        fallback_for(d.vectors, d.vectors_state),
+        crate::barriers::ACCESS_COPY_SOURCE,
+    );
+    to_copy.extend(v_to);
+    back_from_copy.extend(v_back);
+    // SAFETY: an open host list; the title's two textures in a layout that holds a
+    // copy's read (bracketed where they are not, `crate::barriers::bracket_in_list`);
+    // our two, which every list leaves in their state of rest.
     unsafe {
+        crate::barriers::record_textures(&list.list, &to_copy);
         list.list.ResourceBarrier(&[
             transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
             transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
@@ -636,6 +673,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
             transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
             transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
         ]);
+        crate::barriers::record_textures(&list.list, &back_from_copy);
     }
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
