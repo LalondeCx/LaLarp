@@ -94,7 +94,13 @@ fn host_values(hash: &mut blake3::Hasher) {
         // LaLarp, under Wine: integer image loads as integers, one return block.
         u8::from(larp_shader::emit::int_image_loads()),
         u8::from(larp_shader::emit::single_return()),
+        // LaLarp, AMD: lane-independent compute in waves of 32 (larpcity #5508), legacy
+        // products in Mesa's fmulz form under Wine (#5565).
+        u8::from(larp_shader::emit::amd_wave32_cs()),
+        u8::from(larp_shader::emit::fmulz_legacy_mul()),
     ]);
+    // And the host float forms in effect (AMD's default included, larpcity #5506).
+    hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
     // And the widest waves the host runs: a host of 64-lane waves retries
     // with the 32-lane forms what does not translate for 64.
     hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());

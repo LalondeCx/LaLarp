@@ -2439,6 +2439,86 @@ pub(super) fn host_is_amd() -> bool {
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// An on-by-default translator switch: off with `0`, `off` or `false` (read once).
+fn switch_on(cell: &'static std::sync::OnceLock<bool>, var: &str) -> bool {
+    *cell.get_or_init(|| {
+        !matches!(
+            std::env::var(var).ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "OFF" | "Off")
+        )
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`host_float_bits`] as given.
+    pub(super) static TEST_HOST_FLOAT_BITS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The host float forms in effect (larpcity #484, on AMD by default from larpcity #5506):
+/// bit 0 = the host's own `FMax`/`FMin` ([`Lower::max_min`] without the -0/+0 fix-up; AMD's
+/// `v_max_f32` / `v_min_f32` order -0 below +0 as the console's do), bit 2 = a median of
+/// three with two non-NaN constants as a clamp ([`Lower::med3`]; not for the pair
+/// (-0, +0)). Bit 1 (larpcity's NVIDIA legacy-multiply shortcut) is not in LaLarp.
+///
+/// `LARP_HOST_FLOAT`: `0`/`off` none, `1`/`on` all, or a bitmask; unset = `0b101`. Only on
+/// an AMD host ([`host_is_amd`]); nothing elsewhere.
+pub fn host_float_bits() -> u32 {
+    #[cfg(test)]
+    if let Some(bits) = TEST_HOST_FLOAT_BITS.get() {
+        return bits & 0b101;
+    }
+    if !host_is_amd() {
+        return 0;
+    }
+    static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        std::env::var("LARP_HOST_FLOAT").ok().and_then(|v| match v.trim() {
+            "0" | "off" | "false" => Some(0),
+            "1" | "on" | "true" => Some(0b111),
+            s => s.parse::<u32>().ok(),
+        })
+    });
+    asked.unwrap_or(0b101) & 0b101
+}
+
+/// Whether a lane-independent compute program (no cross-lane code, no LDS the console's one
+/// wave shares without barriers) is made with `WaveSize(32)` on an AMD host (larpcity #5508):
+/// without a size the driver may run compute in waves of 64, which halves occupancy for code
+/// that never looks at its neighbours. Not for a console wave64 program with LDS, which may
+/// rely on the order within its wave. `LARP_AMD_WAVE32_CS=0` turns it off.
+pub(super) fn amd_wave32_cs_for(is_amd: bool, lds_dwords: u32, wave64: bool) -> bool {
+    is_amd && (lds_dwords == 0 || !wave64)
+}
+
+/// Whether [`amd_wave32_cs_for`] is on for this host: an AMD host, `LARP_AMD_WAVE32_CS` not `0`.
+pub fn amd_wave32_cs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    host_is_amd() && switch_on(&ON, "LARP_AMD_WAVE32_CS")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`fmulz_legacy_mul`] as given.
+    pub(super) static TEST_FMULZ: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a legacy product (`v_mul_legacy_f32`) is lowered in the form Mesa's
+/// `nir_opt_algebraic` folds into one `fmulz` (`v_mul_dx9_zero_f32`) (larpcity #5565): on an
+/// AMD host under Wine (RADV) with waves of 64. AMD's Windows compiler does not fold it.
+/// `LARP_FMULZ_FORM=0` keeps the select form.
+pub fn fmulz_legacy_mul() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_FMULZ.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    host_is_amd()
+        && host_on_wine()
+        && HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) != 32
+        && switch_on(&ON, "LARP_FMULZ_FORM")
+}
+
 /// Whether BVH builder (`is_spilled`) atomic instructions emit a UAV device
 /// memory fence (`dx.op.barrier(2)`): on by default on AMD GPUs (port of
 /// VIctory-Belobug-AMD `72e748ea` / Darner `builder_fences`), off by default
@@ -3282,6 +3362,9 @@ impl<'a> Lower<'a> {
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
+            } else if amd_wave32_cs() && amd_wave32_cs_for(true, s.lds_dwords, x.native.wave64) {
+                // lane-independent on an AMD host: waves of 32 (larpcity #5508)
+                s.wave_size = Some(32);
             }
         }
         let mut no_barrier = HashSet::new();
@@ -5352,6 +5435,11 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
+        // The host's own (AMD: `v_max_f32` orders -0 below +0 as the console does;
+        // `LARP_HOST_FLOAT` bit 0, larpcity #5506).
+        if host_float_bits() & 1 != 0 {
+            return r;
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -5631,6 +5719,27 @@ impl<'a> Lower<'a> {
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
+        // Two non-NaN constants: a clamp of the third (`LARP_HOST_FLOAT` bit 2, larpcity
+        // #5506). A NaN third gives the lower constant either way. Not for (-0, +0), whose
+        // order the host's minimum and maximum may not keep.
+        if host_float_bits() & 4 != 0 {
+            let k = [a, b, third].map(|x| self.s.m.float_const(x));
+            let ordered = match k {
+                [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
+                [Some(x), None, Some(y)] => Some((b, a, third, x, y)),
+                [Some(x), Some(y), None] => Some((third, a, b, x, y)),
+                _ => None,
+            };
+            if let Some((v, k1, k2, x, y)) = ordered
+                && !x.is_nan()
+                && !y.is_nan()
+                && !(x == 0.0 && y == 0.0 && x.to_bits() != y.to_bits())
+            {
+                let (lo, hi) = if x.total_cmp(&y).is_le() { (k1, k2) } else { (k2, k1) };
+                let raised = self.binary(35, v, lo);
+                return self.binary(36, raised, hi);
+            }
+        }
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
@@ -5712,8 +5821,25 @@ impl<'a> Lower<'a> {
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
-        let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
+        // AMD under Wine (RADV, waves of 64): `(b == 0 ? 0 : a) × (a == 0 ? 0 : b)`, and with a
+        // constant factor `a × (a == 0 ? 0 : k)`: the forms Mesa's `nir_opt_algebraic` folds
+        // into one `fmulz` (`v_mul_dx9_zero_f32`); it folds only part of the select of the
+        // product below (larpcity #5565: RADV, 765 pixel programs -5.9% code, -16% SGPR
+        // spills). A -0 factor times a non-zero one may give -0 where the console gives +0.
+        // `LARP_FMULZ_FORM=0` keeps the select form.
+        if fmulz_legacy_mul() {
+            let az = self.s.m.cmp(c, pred::OEQ, a, zero);
+            let a2 = if self.s.m.float_const(b).is_some() {
+                a
+            } else {
+                let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
+                self.s.m.select(c, bz, zero, a)
+            };
+            let b2 = self.s.m.select(c, az, zero, b);
+            return self.s.m.bin(c, Bin::Mul, a2, b2);
+        }
+        let m = self.s.m.bin(c, Bin::Mul, a, b);
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);
@@ -16528,6 +16654,164 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+    const fn vop3(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+        [
+            0x35 << 26 | (op as u32 & 0x3FF) << 16 | vdst as u32,
+            (src2 as u32 & 0x1FF) << 18 | (src1 as u32 & 0x1FF) << 9 | (src0 as u32 & 0x1FF),
+        ]
+    }
+
+    /// A compute program of `body` (v0 stored to the UAV at s[8:11]) lowered with the host
+    /// AMD or not (`is_amd`; `None`: as set).
+    fn lower_cs_for_wave_size(
+        wave64: bool,
+        threads: [u32; 3],
+        lds_granules: u32,
+        body: &[u32],
+        is_amd: Option<bool>,
+    ) -> super::Lowered {
+        struct ResetAmd(Option<bool>);
+        impl Drop for ResetAmd {
+            fn drop(&mut self) {
+                super::TEST_HOST_AMD.set(self.0);
+            }
+        }
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.extend_from_slice(body);
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (5 << 1) | ((lds_granules & 0x1FF) << 15),
+                threads,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let _guard = ResetAmd(super::TEST_HOST_AMD.replace(is_amd));
+        super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower")
+    }
+
+    #[test]
+    fn amd_wave32_cs_predicate_gates_vendor_lds_and_wave64() {
+        for (is_amd, lds_dwords, wave64, expected) in [
+            (false, 0, false, false),
+            (false, 0, true, false),
+            (false, 128, false, false),
+            (false, 128, true, false),
+            (true, 0, false, true),
+            (true, 0, true, true),
+            (true, 128, false, true),
+            (true, 128, true, false),
+        ] {
+            assert_eq!(
+                super::amd_wave32_cs_for(is_amd, lds_dwords, wave64),
+                expected,
+                "is_amd={is_amd} lds_dwords={lds_dwords} wave64={wave64}"
+            );
+        }
+    }
+
+    /// larpcity #5508: an AMD host makes a lane-independent compute program with
+    /// `WaveSize(32)`; other hosts' output stays as it was.
+    #[test]
+    fn amd_emits_wave32_for_lane_independent_cs_and_leaves_non_amd_as_it_was() {
+        // v_mov_b32 v0, 0
+        let plain = [vop1(0x001, 0, 128)];
+
+        let non_amd_w64 = lower_cs_for_wave_size(true, [64, 1, 1], 0, &plain, Some(false));
+        let amd_w64 = lower_cs_for_wave_size(true, [64, 1, 1], 0, &plain, Some(true));
+        assert_eq!(non_amd_w64.wave_size, None);
+        assert_eq!(amd_w64.wave_size, Some(32));
+        assert_ne!(amd_w64.dxil, non_amd_w64.dxil);
+
+        // wave32 with LDS, groups of several waves: waves of 32 on AMD
+        let non_amd_w32_lds = lower_cs_for_wave_size(false, [64, 1, 1], 1, &plain, Some(false));
+        let amd_w32_lds = lower_cs_for_wave_size(false, [64, 1, 1], 1, &plain, Some(true));
+        assert_eq!(non_amd_w32_lds.wave_size, None);
+        assert_eq!(amd_w32_lds.wave_size, Some(32));
+
+        // wave64 with LDS, groups of several waves: no size forced (order within the wave)
+        let non_amd_w64_lds = lower_cs_for_wave_size(true, [128, 1, 1], 1, &plain, Some(false));
+        let amd_w64_lds = lower_cs_for_wave_size(true, [128, 1, 1], 1, &plain, Some(true));
+        assert_eq!(amd_w64_lds.wave_size, None);
+        assert_eq!(amd_w64_lds.dxil, non_amd_w64_lds.dxil);
+
+        // cross-lane code (`v_mbcnt_lo_u32_b32`) keeps the console's waves of 64
+        let cross_lane = vop3(0x365, 0, 193, 128, 128);
+        let non_amd_cross = lower_cs_for_wave_size(true, [64, 1, 1], 0, &cross_lane, Some(false));
+        let amd_cross = lower_cs_for_wave_size(true, [64, 1, 1], 0, &cross_lane, Some(true));
+        assert_eq!(non_amd_cross.wave_size, Some(64));
+        assert_eq!(amd_cross.wave_size, Some(64));
+        assert_eq!(amd_cross.dxil, non_amd_cross.dxil);
+    }
+
+    /// larpcity #5506 / #5565: the host float forms and the fmulz form change what a
+    /// maximum, a clamp and a legacy product are made of, and nothing when off.
+    #[test]
+    fn host_float_and_fmulz_forms_change_the_lowering() {
+        struct Reset(Option<u32>, Option<bool>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::TEST_HOST_FLOAT_BITS.set(self.0);
+                super::TEST_FMULZ.set(self.1);
+            }
+        }
+        let _reset = Reset(super::TEST_HOST_FLOAT_BITS.get(), super::TEST_FMULZ.get());
+        let lower_with = |bits: u32, fmulz: bool, body: &[u32]| {
+            super::TEST_HOST_FLOAT_BITS.set(Some(bits));
+            super::TEST_FMULZ.set(Some(fmulz));
+            lower_cs_for_wave_size(false, [32, 1, 1], 0, body, Some(false)).dxil
+        };
+        // v_cvt_f32_u32 v1, v0 (the thread's number, a value); v_max_f32 v0, 1.0, v1
+        let max = [vop1(0x006, 1, 256), vop2(0x10, 0, 1, 242)];
+        assert_ne!(lower_with(0, false, &max), lower_with(1, false, &max));
+        assert_eq!(lower_with(0, false, &max), lower_with(4, false, &max));
+        // v_med3_f32 v0, v1, 0.0, 1.0
+        let med3 = [vop1(0x006, 1, 256), vop3(0x157, 0, 257, 128, 242)[0], vop3(0x157, 0, 257, 128, 242)[1]];
+        assert_ne!(lower_with(0, false, &med3), lower_with(4, false, &med3));
+        // v_mul_legacy_f32 v0, v1, v2
+        let legacy = [vop1(0x006, 1, 256), vop1(0x005, 2, 256), vop2(0x07, 0, 2, 257)];
+        assert_ne!(lower_with(0, false, &legacy), lower_with(0, true, &legacy));
+        assert_eq!(lower_with(0, false, &legacy), lower_with(5, false, &legacy));
     }
 }
 

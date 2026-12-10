@@ -53,6 +53,12 @@ pub const REVISIONS: &[(&str, u32)] = &[
     ("int_image_loads", 1),
     // One return block per function, under Wine (`single_return`; larpcity 49e92e1).
     ("single_return", 1),
+    // AMD: the host's own FMax/FMin and constant clamps (`host_float_bits`; larpcity #5506).
+    ("host_float", 1),
+    // AMD: lane-independent compute programs in waves of 32 (`amd_wave32_cs`; larpcity #5508).
+    ("amd_wave32_cs", 1),
+    // AMD under Wine: legacy products in Mesa's `fmulz` form (`fmulz_legacy_mul`; larpcity #5565).
+    ("fmulz_legacy_mul", 1),
 ];
 
 /// Whether this host takes the path of the revision named `name`; one not
@@ -70,6 +76,9 @@ fn takes(name: &str) -> bool {
         "amd_split_joins" => lower::amd_split_joins(),
         "int_image_loads" => lower::int_image_loads(),
         "single_return" => super::single_return(),
+        "host_float" => lower::host_float_bits() != 0,
+        "amd_wave32_cs" => lower::amd_wave32_cs(),
+        "fmulz_legacy_mul" => lower::fmulz_legacy_mul(),
         _ => true,
     }
 }

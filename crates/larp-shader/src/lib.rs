@@ -55,10 +55,13 @@ pub const SOURCE_FILES: &str = env!("LARP_SHADER_SOURCE_FILES");
 /// The switches the translation of a shader reads (`LARP_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
+    "LARP_AMD_WAVE32_CS",
     "LARP_BVH_FENCES",
     "LARP_DEFER_DISCARDS",
+    "LARP_FMULZ_FORM",
     "LARP_HEAP_FIRST_LANE",
     "LARP_HEAP_NONUNIFORM",
+    "LARP_HOST_FLOAT",
     "LARP_HOST_WAVE",
     "LARP_INT_IMAGE_LOADS",
     "LARP_LOOP_REPORT",
